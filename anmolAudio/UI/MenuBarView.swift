@@ -223,13 +223,31 @@ struct MenuBarView: View {
             if oldValue != nil,
                let id = newValue,
                let device = deviceManager.selectedOutput {
-                devicePresetMemory.setLastPresetID(id, for: device.uid)
+                let isClosed = deviceManager.isLidClosed || ClamshellMonitor.isLidClosed
+                if (device.transportType == .builtIn || device.uid == "BuiltInSpeakerDevice") && isClosed && outputPreferences.isClosedLidEQEnabled(for: device.uid) {
+                    if outputPreferences.closedLidEQMode(for: device.uid) == .custom {
+                        outputPreferences.setClosedLidCustomPresetID(id, for: device.uid)
+                    } else {
+                        // In Clarity Boost addon mode, picking a preset updates the base preset
+                        devicePresetMemory.setLastPresetID(id, for: device.uid)
+                    }
+                } else {
+                    devicePresetMemory.setLastPresetID(id, for: device.uid)
+                }
             }
         }
+        .onChange(of: deviceManager.isLidClosed) { _, _ in
+            autoRecallPreset(for: deviceManager.selectedOutput)
+        }
+        .onChange(of: outputPreferences.knownDevices) { _, _ in
+            autoRecallPreset(for: deviceManager.selectedOutput)
+        }
+        .onAppear {
+            autoRecallPreset(for: deviceManager.selectedOutput)
+        }
         .onChange(of: engine.currentPreset) { _, new in
-            // Engine changed preset externally (e.g. editor deleted the current
-            // preset and moved to a neighbor). Keep the dropdown in sync.
-            if let id = new?.id, id != selectedPresetID {
+            // Engine changed preset externally. Keep the dropdown in sync if matching a known preset.
+            if let id = new?.id, visiblePresets.contains(where: { $0.id == id }), id != selectedPresetID {
                 selectedPresetID = id
             }
         }
@@ -762,45 +780,59 @@ struct MenuBarView: View {
     private let pickerWidth: CGFloat = 232
 
     private var presetPicker: some View {
-        HStack(spacing: 8) {
-            Text("Preset")
-                .frame(width: labelColumnWidth, alignment: .leading)
-            FixedWidthPopUp(
-                width: pickerWidth,
-                selection: Binding(
-                    get: { selectedPresetID?.uuidString ?? "" },
-                    set: { uuidString in
-                        // Route through userPickedPreset so an explicit
-                        // dropdown selection is recorded as a real
-                        // interaction — that's what marks the suggestion
-                        // banner as handled for this device.
-                        if let id = UUID(uuidString: uuidString) {
-                            userPickedPreset(id)
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 8) {
+                Text("Preset")
+                    .frame(width: labelColumnWidth, alignment: .leading)
+                FixedWidthPopUp(
+                    width: pickerWidth,
+                    selection: Binding(
+                        get: { selectedPresetID?.uuidString ?? "" },
+                        set: { uuidString in
+                            // Route through userPickedPreset so an explicit
+                            // dropdown selection is recorded as a real
+                            // interaction — that's what marks the suggestion
+                            // banner as handled for this device.
+                            if let id = UUID(uuidString: uuidString) {
+                                userPickedPreset(id)
+                            }
+                        }
+                    ),
+                    items: anmolAudio.sortedPresetItems(
+                        presets: visiblePresets,
+                        catalog: presetCatalog,
+                        store: presetStore
+                    ),
+                    actions: presetPickerActions(),
+                    onAction: { actionID in
+                        switch actionID {
+                        case "new":
+                            createNewPresetAndOpenEditor()
+                        case "library":
+                            dismissMenuBarWindow()
+                            openWindow(id: "library")
+                            NSApp.activate(ignoringOtherApps: true)
+                        case "suggest":
+                            triggerManualSuggestion()
+                        default:
+                            break
                         }
                     }
-                ),
-                items: anmolAudio.sortedPresetItems(
-                    presets: visiblePresets,
-                    catalog: presetCatalog,
-                    store: presetStore
-                ),
-                actions: presetPickerActions(),
-                onAction: { actionID in
-                    switch actionID {
-                    case "new":
-                        createNewPresetAndOpenEditor()
-                    case "library":
-                        dismissMenuBarWindow()
-                        openWindow(id: "library")
-                        NSApp.activate(ignoringOtherApps: true)
-                    case "suggest":
-                        triggerManualSuggestion()
-                    default:
-                        break
-                    }
+                )
+                .help("Pick a preset \u{2022} \u{2318}N new \u{2022} \u{2318}D suggest \u{2022} \u{2318}L library")
+            }
+
+            let isLidClosed = deviceManager.isLidClosed || ClamshellMonitor.isLidClosed
+            if let dev = deviceManager.selectedOutput,
+               (dev.transportType == .builtIn || dev.uid == "BuiltInSpeakerDevice"),
+               isLidClosed && outputPreferences.isClosedLidEQEnabled(for: dev.uid) && outputPreferences.closedLidEQMode(for: dev.uid) == .clarityBoost {
+                HStack(spacing: 4) {
+                    Spacer().frame(width: labelColumnWidth + 8)
+                    Text("+ Clarity Boost active (Lid closed)")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(Color.accentColor)
                 }
-            )
-            .help("Pick a preset \u{2022} \u{2318}N new \u{2022} \u{2318}D suggest \u{2022} \u{2318}L library")
+            }
         }
     }
 
@@ -923,7 +955,11 @@ struct MenuBarView: View {
                         deviceManager.selectedOutput = deviceManager.outputDevices.first { $0.uid == uid }
                     }
                 ),
-                items: deviceManager.outputDevices.map { .init(id: $0.uid, title: $0.name) }
+                items: deviceManager.outputDevices.map { device in
+                    let isClamshell = (deviceManager.isLidClosed || ClamshellMonitor.isLidClosed) && (device.transportType == .builtIn || device.uid == "BuiltInSpeakerDevice")
+                    let title = isClamshell ? "\(device.name) (Lid closed)" : device.name
+                    return .init(id: device.uid, title: title)
+                }
             )
             .disabled(deviceManager.outputDevices.isEmpty)
             .help("Pick the audio device anmolAudio plays to")
@@ -958,14 +994,28 @@ struct MenuBarView: View {
 
     private func wireUp() {
         if selectedPresetID == nil {
-            // Prefer the preset the user last used with this output device, if
-            // we have one and it's currently visible. If not, preserve the
-            // engine's currently active preset. Otherwise fall back to
-            // whatever's first in the picker.
-            if let device = deviceManager.selectedOutput,
-               let lastID = devicePresetMemory.lastPresetID(for: device.uid),
-               visiblePresets.contains(where: { $0.id == lastID }) {
-                selectedPresetID = lastID
+            let isClosed = deviceManager.isLidClosed || ClamshellMonitor.isLidClosed
+            let dev = deviceManager.selectedOutput
+            let isClarityActive = dev != nil && (dev!.transportType == .builtIn || dev!.uid == "BuiltInSpeakerDevice") && isClosed && outputPreferences.isClosedLidEQEnabled(for: dev!.uid) && outputPreferences.closedLidEQMode(for: dev!.uid) == .clarityBoost
+
+            let targetPreset: EQPreset? = {
+                if isClarityActive, let dev {
+                    if let lastID = devicePresetMemory.lastPresetID(for: dev.uid),
+                       let p = visiblePresets.first(where: { $0.id == lastID }) {
+                        return p
+                    }
+                }
+                return anmolAudio.resolvedPreset(
+                    for: dev,
+                    isLidClosed: isClosed,
+                    outputPreferences: outputPreferences,
+                    presetCatalog: presetCatalog,
+                    presetStore: presetStore,
+                    devicePresetMemory: devicePresetMemory
+                )
+            }()
+            if let targetPreset {
+                selectedPresetID = targetPreset.id
             } else if let currentID = engine.currentPreset?.id,
                       visiblePresets.contains(where: { $0.id == currentID }) {
                 selectedPresetID = currentID
@@ -979,12 +1029,28 @@ struct MenuBarView: View {
     /// and it's currently visible. No-op when we'd just be re-asserting the
     /// current selection.
     private func autoRecallPreset(for device: AudioDevice?) {
-        guard let device,
-              let lastID = devicePresetMemory.lastPresetID(for: device.uid),
-              visiblePresets.contains(where: { $0.id == lastID }),
-              selectedPresetID != lastID
+        guard let device else { return }
+        let isClosed = deviceManager.isLidClosed || ClamshellMonitor.isLidClosed
+        let isClarityActive = (device.transportType == .builtIn || device.uid == "BuiltInSpeakerDevice") && isClosed && outputPreferences.isClosedLidEQEnabled(for: device.uid) && outputPreferences.closedLidEQMode(for: device.uid) == .clarityBoost
+
+        let targetID: UUID? = {
+            if isClarityActive {
+                return devicePresetMemory.lastPresetID(for: device.uid)
+            }
+            let targetPreset = anmolAudio.resolvedPreset(
+                for: device,
+                isLidClosed: isClosed,
+                outputPreferences: outputPreferences,
+                presetCatalog: presetCatalog,
+                presetStore: presetStore,
+                devicePresetMemory: devicePresetMemory
+            )
+            return targetPreset?.id
+        }()
+        guard let finalID = targetID,
+              selectedPresetID != finalID
         else { return }
-        selectedPresetID = lastID
+        selectedPresetID = finalID
     }
 
     /// Recompute the suggestion banner for the current output. Suppressed when
@@ -1116,8 +1182,22 @@ struct MenuBarView: View {
     private func applySelectedPreset(id: UUID? = nil) {
         guard let targetID = id ?? selectedPresetID,
               let preset = visiblePresets.first(where: { $0.id == targetID }) else { return }
-        if engine.currentPreset?.id == preset.id { return }
-        engine.apply(preset: preset)
+        let isClosed = deviceManager.isLidClosed || ClamshellMonitor.isLidClosed
+        let effectivePreset: EQPreset = {
+            if let dev = deviceManager.selectedOutput,
+               (dev.transportType == .builtIn || dev.uid == "BuiltInSpeakerDevice"),
+               isClosed && outputPreferences.isClosedLidEQEnabled(for: dev.uid) && outputPreferences.closedLidEQMode(for: dev.uid) == .clarityBoost {
+                return preset.applyingClarityBoostAddon(
+                    treble: outputPreferences.clarityTrebleGain(for: dev.uid),
+                    boxiness: outputPreferences.clarityBoxinessGain(for: dev.uid),
+                    presence: outputPreferences.clarityPresenceGain(for: dev.uid),
+                    preamp: outputPreferences.clarityPreampDelta(for: dev.uid)
+                )
+            }
+            return preset
+        }()
+        if engine.currentPreset?.id == effectivePreset.id { return }
+        engine.apply(preset: effectivePreset)
     }
 
     private func startEngine() {

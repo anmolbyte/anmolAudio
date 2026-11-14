@@ -10,18 +10,70 @@ func visiblePresets(catalog: PresetCatalog, store: PresetStore) -> [EQPreset] {
 /// True when a preset is one anmolAudio owns rather than the user: the bundled
 /// Flat preset, or a preset the catalog is vending. Those are read-only — the
 /// editor's Tweak… flow is how you get an editable copy.
-///
-/// A catalog ID that *also* exists in the user's library is deliberately not
-/// read-only. That can only happen when an exported copy of a catalog built-in
-/// was imported before anmolAudio started re-stamping those IDs (#144); the copy
-/// belongs to the user, so it has to stay editable and deletable — otherwise
-/// it is stuck in the library with no way to remove it short of deleting
-/// `presets.json` by hand.
 @MainActor
 func isReadOnlyPreset(_ preset: EQPreset, catalog: PresetCatalog, store: PresetStore) -> Bool {
-    if store.isBundledFlat(preset) { return true }
+    if store.isBundledFlat(preset) || preset.id == EQPreset.clarityBoostID { return true }
     guard catalog.isBuiltIn(preset.id) else { return false }
     return !store.presets.contains { $0.id == preset.id }
+}
+
+/// Resolves the effective preset for a device, taking into account closed-lid (clamshell) mode
+/// for built-in speakers when enabled, and normal per-device preset memory otherwise.
+@MainActor
+func resolvedPreset(
+    for device: AudioDevice?,
+    isLidClosed: Bool,
+    outputPreferences: OutputSelectionPreferences,
+    presetCatalog: PresetCatalog,
+    presetStore: PresetStore,
+    devicePresetMemory: DevicePresetMemory
+) -> EQPreset? {
+    guard let device else { return nil }
+    let visible = visiblePresets(catalog: presetCatalog, store: presetStore)
+
+    // Base preset chosen by the user for this device
+    let basePreset: EQPreset = {
+        if let lastID = devicePresetMemory.lastPresetID(for: device.uid),
+           lastID != EQPreset.clarityBoostID,
+           let preset = visible.first(where: { $0.id == lastID }) {
+            return preset
+        }
+        if let macbookPreset = visible.first(where: { $0.name.localizedCaseInsensitiveContains("Macbook") }) {
+            return macbookPreset
+        }
+        if let flat = visible.first(where: { $0.id == EQPreset.flatID }) {
+            return flat
+        }
+        return visible.first ?? EQPreset.flat
+    }()
+
+    // Clamshell mode check: strictly for built-in speakers when the lid is closed
+    if (device.transportType == .builtIn || device.uid == "BuiltInSpeakerDevice") && isLidClosed && outputPreferences.isClosedLidEQEnabled(for: device.uid) {
+        let mode = outputPreferences.closedLidEQMode(for: device.uid)
+        let resolvedAddon = {
+            basePreset.applyingClarityBoostAddon(
+                treble: outputPreferences.clarityTrebleGain(for: device.uid),
+                boxiness: outputPreferences.clarityBoxinessGain(for: device.uid),
+                presence: outputPreferences.clarityPresenceGain(for: device.uid),
+                preamp: outputPreferences.clarityPreampDelta(for: device.uid)
+            )
+        }
+        switch mode {
+        case .clarityBoost:
+            // Addon on top of the original equalizer
+            return resolvedAddon()
+        case .custom:
+            // Standalone custom preset
+            if let customID = outputPreferences.closedLidCustomPresetID(for: device.uid),
+               let custom = visible.first(where: { $0.id == customID }) {
+                return custom
+            }
+            return resolvedAddon()
+        }
+    }
+
+    // Normal device preset recall (lid open or closed-lid EQ disabled)
+    return basePreset
 }
 
 /// Build the dropdown's row list: built-ins (catalog + bundled Flat) above a

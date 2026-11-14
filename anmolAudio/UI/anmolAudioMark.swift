@@ -34,20 +34,33 @@ extension anmolAudioMark {
         case (false, true):  "speaker.wave.3.fill"
         case (false, false): "speaker.wave.3"
         }
+        let fixedWidth: CGFloat = 24
         let renderer = ImageRenderer(
             content: Image(systemName: symbol, variableValue: isMuted ? nil : Double(volume))
                 .font(.system(size: pointSize * 0.8))
                 .foregroundStyle(.black)
-                .frame(height: pointSize)
+                .frame(width: fixedWidth, height: pointSize, alignment: .center)
         )
         renderer.scale = NSScreen.main?.backingScaleFactor ?? 2.0
         if let image = renderer.nsImage {
             image.isTemplate = true
             return image
         }
+        let targetSize = NSSize(width: fixedWidth, height: pointSize)
         let config = NSImage.SymbolConfiguration(pointSize: pointSize * 0.8, weight: .regular)
-        let fallback = NSImage(systemSymbolName: isMuted ? "speaker.slash" : "speaker.wave.2", accessibilityDescription: "Volume")?.withSymbolConfiguration(config)
-            ?? NSImage(size: NSSize(width: pointSize, height: pointSize))
+        if let base = NSImage(systemSymbolName: isMuted ? "speaker.slash" : "speaker.wave.3", accessibilityDescription: "Volume")?.withSymbolConfiguration(config) {
+            let canvas = NSImage(size: targetSize, flipped: false) { rect in
+                let origin = NSPoint(
+                    x: (rect.width - base.size.width) / 2.0,
+                    y: (rect.height - base.size.height) / 2.0
+                )
+                base.draw(at: origin, from: .zero, operation: .sourceOver, fraction: 1.0)
+                return true
+            }
+            canvas.isTemplate = true
+            return canvas
+        }
+        let fallback = NSImage(size: targetSize)
         fallback.isTemplate = true
         return fallback
     }

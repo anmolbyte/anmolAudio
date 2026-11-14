@@ -1,4 +1,5 @@
 import SwiftUI
+import OSLog
 
 struct DevicesSettingsView: View {
     @ObservedObject var outputPreferences: OutputSelectionPreferences
@@ -239,19 +240,58 @@ struct DevicesSettingsView: View {
                             .fixedSize()
                             .layoutPriority(1)
                     }
+
+                    let isLidClosed = deviceManager.isLidClosed || ClamshellMonitor.isLidClosed
+                    if (record.transportType == .builtIn || record.uid == "BuiltInSpeakerDevice") && isLidClosed {
+                        Text("Lid closed")
+                            .font(.system(size: 10, weight: .bold))
+                            .lineLimit(1)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Color.secondary.opacity(0.15))
+                            .foregroundStyle(.secondary)
+                            .clipShape(Capsule())
+                            .fixedSize()
+                            .layoutPriority(1)
+                    }
                 }
 
-                Text(record.transportType.displayName)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    Text(record.transportType.displayName)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+
+                    let isLidClosed = deviceManager.isLidClosed || ClamshellMonitor.isLidClosed
+                    let isClosedLidActive = (record.transportType == .builtIn || record.uid == "BuiltInSpeakerDevice") && isLidClosed && outputPreferences.isClosedLidEQEnabled(for: record.uid)
+                    if isClosedLidActive {
+                        Text("•")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                        let isClarity = outputPreferences.closedLidEQMode(for: record.uid) == .clarityBoost
+                        Text(isClarity ? "+ Clarity Boost active" : "Closed-lid custom preset active")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+
+            let isLidClosed = deviceManager.isLidClosed || ClamshellMonitor.isLidClosed
+            let isClosedLidActive = (record.transportType == .builtIn || record.uid == "BuiltInSpeakerDevice") && isLidClosed && outputPreferences.isClosedLidEQEnabled(for: record.uid)
+            let isClarityMode = isClosedLidActive && outputPreferences.closedLidEQMode(for: record.uid) == .clarityBoost
 
             // Paired EQ Preset Dropdown with "Add preset…" action
             FixedWidthPopUp(
                 width: 170,
                 selection: Binding(
                     get: {
+                        if isClosedLidActive && !isClarityMode {
+                            // Custom standalone preset mode
+                            if let customID = outputPreferences.closedLidCustomPresetID(for: record.uid),
+                               visiblePresetsList.contains(where: { $0.id == customID }) {
+                                return customID.uuidString
+                            }
+                        }
                         if let last = devicePresetMemory.lastPresetID(for: record.uid),
                            visiblePresetsList.contains(where: { $0.id == last }) {
                             return last.uuidString
@@ -263,9 +303,15 @@ struct DevicesSettingsView: View {
                     },
                     set: { newUUID in
                         if let id = UUID(uuidString: newUUID) {
-                            devicePresetMemory.setLastPresetID(id, for: record.uid)
-                            if isCurrentlySelected, let preset = visiblePresetsList.first(where: { $0.id == id }) {
-                                engine.apply(preset: preset)
+                            if isClosedLidActive && !isClarityMode {
+                                outputPreferences.setClosedLidCustomPresetID(id, for: record.uid)
+                                updateActiveEQIfNeeded(for: record)
+                            } else {
+                                devicePresetMemory.setLastPresetID(id, for: record.uid)
+                                updateActiveEQIfNeeded(for: record)
+                                if !isClosedLidActive, isCurrentlySelected, let preset = visiblePresetsList.first(where: { $0.id == id }) {
+                                    engine.apply(preset: preset)
+                                }
                             }
                         }
                     }
@@ -280,7 +326,11 @@ struct DevicesSettingsView: View {
                 ],
                 onAction: { actionID in
                     if actionID == "new" {
-                        addNewPreset(for: record)
+                        if isClosedLidActive {
+                            addNewClosedLidPreset(for: record)
+                        } else {
+                            addNewPreset(for: record)
+                        }
                     }
                 }
             )
@@ -590,74 +640,252 @@ struct DevicesSettingsView: View {
 
                     Divider()
 
-                    // Bauer Headphone Crossfeed
-                    VStack(alignment: .leading, spacing: 8) {
-                        let isCrossfeedOn = outputPreferences.isCrossfeedEnabled(for: record.uid)
-                        Text("Headphone Crossfeed")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.secondary)
+                    if record.transportType == .builtIn {
+                        // Closed Lid Equalizer for Built-in Speakers
+                        VStack(alignment: .leading, spacing: 8) {
+                            let isLidClosed = deviceManager.isLidClosed || ClamshellMonitor.isLidClosed
+                            let isClosedLidActive = isLidClosed && outputPreferences.isClosedLidEQEnabled(for: record.uid)
+                            let isClarity = outputPreferences.closedLidEQMode(for: record.uid) == .clarityBoost
 
-                        Toggle("Enable Crossfeed (Bauer BS2B)", isOn: Binding(
-                            get: { outputPreferences.isCrossfeedEnabled(for: record.uid) },
-                            set: {
-                                outputPreferences.setIsCrossfeedEnabled($0, for: record.uid)
-                                if engine.activeOutput?.uid == record.uid {
-                                    engine.updateChannelRouting()
+                            HStack {
+                                Text("Closed Lid Equalizer")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                if isClosedLidActive {
+                                    HStack(spacing: 4) {
+                                        Circle()
+                                            .fill(Color.green)
+                                            .frame(width: 6, height: 6)
+                                        Text(isClarity ? "Active (+Clarity Boost addon)" : "Active (Custom preset)")
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(.green)
+                                    }
+                                } else if isLidClosed {
+                                    Text("Lid closed (addon disabled)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    Text("Lid open")
+                                        .font(.caption2)
+                                        .foregroundStyle(.tertiary)
                                 }
                             }
-                        ))
-                        .toggleStyle(.checkbox)
-                        .help("Blends low-frequency spatial cues between channels to reduce headphone listening fatigue.")
 
-                        if isCrossfeedOn {
-                            HStack(spacing: 8) {
-                                Text("Strength")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                            Toggle("Closed lid equalizer", isOn: Binding(
+                                get: { outputPreferences.isClosedLidEQEnabled(for: record.uid) },
+                                set: { enabled in
+                                    outputPreferences.setIsClosedLidEQEnabled(enabled, for: record.uid)
+                                    updateActiveEQIfNeeded(for: record)
+                                }
+                            ))
+                            .toggleStyle(.checkbox)
+                            .help("Applies acoustic compensation when MacBook lid is closed in clamshell mode.")
 
-                                Slider(
-                                    value: Binding(
-                                        get: { Double(outputPreferences.crossfeedStrength(for: record.uid)) },
-                                        set: {
-                                            outputPreferences.setCrossfeedStrength(Float($0), for: record.uid)
-                                            if engine.activeOutput?.uid == record.uid {
-                                                engine.updateChannelRouting()
+                            if outputPreferences.isClosedLidEQEnabled(for: record.uid) {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Picker("", selection: Binding(
+                                        get: { outputPreferences.closedLidEQMode(for: record.uid) },
+                                        set: { newMode in
+                                            outputPreferences.setClosedLidEQMode(newMode, for: record.uid)
+                                            updateActiveEQIfNeeded(for: record)
+                                        }
+                                    )) {
+                                        Text("Clarity boost (addon)").tag(OutputSelectionPreferences.ClosedLidEQMode.clarityBoost)
+                                        Text("Custom preset (standalone)").tag(OutputSelectionPreferences.ClosedLidEQMode.custom)
+                                    }
+                                    .pickerStyle(.radioGroup)
+                                    .labelsHidden()
+
+                                    if outputPreferences.closedLidEQMode(for: record.uid) == .clarityBoost {
+                                        VStack(alignment: .leading, spacing: 8) {
+                                            Text("Acoustically compensates for the closed display on top of your currently selected equalizer. Fine-tune the boost parameters:")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .fixedSize(horizontal: false, vertical: true)
+
+                                            VStack(alignment: .leading, spacing: 6) {
+                                                claritySliderRow(
+                                                    title: "Treble (4 kHz Shelf)",
+                                                    value: Binding(
+                                                        get: { Double(outputPreferences.clarityTrebleGain(for: record.uid)) },
+                                                        set: {
+                                                            outputPreferences.setClarityTrebleGain(Float($0), for: record.uid)
+                                                            updateActiveEQIfNeeded(for: record)
+                                                        }
+                                                    ),
+                                                    range: 0.0...8.0,
+                                                    step: 0.5
+                                                )
+
+                                                claritySliderRow(
+                                                    title: "Boxiness Cut (400 Hz Peak)",
+                                                    value: Binding(
+                                                        get: { Double(outputPreferences.clarityBoxinessGain(for: record.uid)) },
+                                                        set: {
+                                                            outputPreferences.setClarityBoxinessGain(Float($0), for: record.uid)
+                                                            updateActiveEQIfNeeded(for: record)
+                                                        }
+                                                    ),
+                                                    range: -6.0...0.0,
+                                                    step: 0.5
+                                                )
+
+                                                claritySliderRow(
+                                                    title: "Presence (2.5 kHz Peak)",
+                                                    value: Binding(
+                                                        get: { Double(outputPreferences.clarityPresenceGain(for: record.uid)) },
+                                                        set: {
+                                                            outputPreferences.setClarityPresenceGain(Float($0), for: record.uid)
+                                                            updateActiveEQIfNeeded(for: record)
+                                                        }
+                                                    ),
+                                                    range: 0.0...4.0,
+                                                    step: 0.5
+                                                )
+
+                                                claritySliderRow(
+                                                    title: "Preamp Headroom",
+                                                    value: Binding(
+                                                        get: { Double(outputPreferences.clarityPreampDelta(for: record.uid)) },
+                                                        set: {
+                                                            outputPreferences.setClarityPreampDelta(Float($0), for: record.uid)
+                                                            updateActiveEQIfNeeded(for: record)
+                                                        }
+                                                    ),
+                                                    range: -6.0...0.0,
+                                                    step: 0.5
+                                                )
+                                            }
+                                            .padding(.top, 2)
+
+                                            HStack {
+                                                Spacer()
+                                                Button("Reset to Defaults") {
+                                                    outputPreferences.resetClarityBoostToDefaults(for: record.uid)
+                                                    updateActiveEQIfNeeded(for: record)
+                                                }
+                                                .buttonStyle(.plain)
+                                                .font(.caption2)
+                                                .foregroundStyle(Color.accentColor)
                                             }
                                         }
-                                    ),
-                                    in: 0.0...1.0
-                                )
+                                    } else {
+                                        HStack(spacing: 8) {
+                                            Text("Preset:")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
 
-                                HStack(spacing: 1) {
-                                    TextField(
-                                        "",
+                                            FixedWidthPopUp(
+                                                width: 170,
+                                                selection: Binding(
+                                                    get: {
+                                                        if let customID = outputPreferences.closedLidCustomPresetID(for: record.uid),
+                                                           visiblePresetsList.contains(where: { $0.id == customID }) {
+                                                            return customID.uuidString
+                                                        }
+                                                        if let flat = visiblePresetsList.first(where: { $0.id == EQPreset.flatID }) {
+                                                            return flat.id.uuidString
+                                                        }
+                                                        return visiblePresetsList.first?.id.uuidString ?? ""
+                                                    },
+                                                    set: { newUUID in
+                                                        if let id = UUID(uuidString: newUUID) {
+                                                            outputPreferences.setClosedLidCustomPresetID(id, for: record.uid)
+                                                            updateActiveEQIfNeeded(for: record)
+                                                        }
+                                                    }
+                                                ),
+                                                items: anmolAudio.sortedPresetItems(
+                                                    presets: visiblePresetsList,
+                                                    catalog: presetCatalog,
+                                                    store: presetStore
+                                                ),
+                                                actions: [
+                                                    .init(id: "new", title: "Add preset\u{2026}")
+                                                ],
+                                                onAction: { actionID in
+                                                    if actionID == "new" {
+                                                        addNewClosedLidPreset(for: record)
+                                                    }
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                                .padding(.leading, 18)
+                            }
+                        }
+                    } else {
+                        // Bauer Headphone Crossfeed
+                        VStack(alignment: .leading, spacing: 8) {
+                            let isCrossfeedOn = outputPreferences.isCrossfeedEnabled(for: record.uid)
+                            Text("Headphone Crossfeed")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.secondary)
+
+                            Toggle("Enable Crossfeed (Bauer BS2B)", isOn: Binding(
+                                get: { outputPreferences.isCrossfeedEnabled(for: record.uid) },
+                                set: {
+                                    outputPreferences.setIsCrossfeedEnabled($0, for: record.uid)
+                                    if engine.activeOutput?.uid == record.uid {
+                                        engine.updateChannelRouting()
+                                    }
+                                }
+                            ))
+                            .toggleStyle(.checkbox)
+                            .help("Blends low-frequency spatial cues between channels to reduce headphone listening fatigue.")
+
+                            if isCrossfeedOn {
+                                HStack(spacing: 8) {
+                                    Text("Strength")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+
+                                    Slider(
                                         value: Binding(
-                                            get: { Int(round(outputPreferences.crossfeedStrength(for: record.uid) * 100)) },
-                                            set: { newVal in
-                                                let clamped = max(0, min(100, newVal))
-                                                outputPreferences.setCrossfeedStrength(Float(clamped) / 100.0, for: record.uid)
+                                            get: { Double(outputPreferences.crossfeedStrength(for: record.uid)) },
+                                            set: {
+                                                outputPreferences.setCrossfeedStrength(Float($0), for: record.uid)
                                                 if engine.activeOutput?.uid == record.uid {
                                                     engine.updateChannelRouting()
                                                 }
                                             }
                                         ),
-                                        format: .number
+                                        in: 0.0...1.0
                                     )
-                                    .textFieldStyle(.plain)
-                                    .font(.caption.monospacedDigit())
-                                    .multilineTextAlignment(.trailing)
-                                    .frame(width: 32)
-                                    .padding(.horizontal, 4)
-                                    .padding(.vertical, 2)
-                                    .background(Color(nsColor: .controlBackgroundColor))
-                                    .clipShape(RoundedRectangle(cornerRadius: 4))
 
-                                    Text("%")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
+                                    HStack(spacing: 1) {
+                                        TextField(
+                                            "",
+                                            value: Binding(
+                                                get: { Int(round(outputPreferences.crossfeedStrength(for: record.uid) * 100)) },
+                                                set: { newVal in
+                                                    let clamped = max(0, min(100, newVal))
+                                                    outputPreferences.setCrossfeedStrength(Float(clamped) / 100.0, for: record.uid)
+                                                    if engine.activeOutput?.uid == record.uid {
+                                                        engine.updateChannelRouting()
+                                                    }
+                                                }
+                                            ),
+                                            format: .number
+                                        )
+                                        .textFieldStyle(.plain)
+                                        .font(.caption.monospacedDigit())
+                                        .multilineTextAlignment(.trailing)
+                                        .frame(width: 32)
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 2)
+                                        .background(Color(nsColor: .controlBackgroundColor))
+                                        .clipShape(RoundedRectangle(cornerRadius: 4))
+
+                                        Text("%")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
+                                .padding(.leading, 18)
                             }
-                            .padding(.leading, 18)
                         }
                     }
                 }
@@ -710,6 +938,33 @@ struct DevicesSettingsView: View {
         }
     }
 
+    private func claritySliderRow(
+        title: String,
+        value: Binding<Double>,
+        range: ClosedRange<Double>,
+        step: Double
+    ) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(width: 155, alignment: .leading)
+            Slider(value: value, in: range, step: step)
+            Text(formatClarityDB(Float(value.wrappedValue)))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: 52, alignment: .trailing)
+        }
+    }
+
+    private func formatClarityDB(_ val: Float) -> String {
+        if val > 0 {
+            return String(format: "+%.1f dB", val)
+        } else {
+            return String(format: "%.1f dB", val)
+        }
+    }
+
     private func addNewPreset(for record: OutputSelectionPreferences.KnownDeviceRecord) {
         let presetName = presetStore.uniqueName(based: "\(record.name) EQ")
         let preset = EQPreset.blank(name: presetName)
@@ -718,6 +973,46 @@ struct DevicesSettingsView: View {
         if deviceManager.selectedOutput?.uid == record.uid {
             engine.apply(preset: preset)
         }
+        openWindow(id: "editor")
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func updateActiveEQIfNeeded(for record: OutputSelectionPreferences.KnownDeviceRecord) {
+        let isLidClosed = ClamshellMonitor.isLidClosed || deviceManager.isLidClosed
+        let activeOut = engine.activeOutput ?? deviceManager.selectedOutput
+        let isBuiltIn = record.transportType == .builtIn || record.uid == "BuiltInSpeakerDevice"
+        let isCurrent = (activeOut?.uid == record.uid) || (isBuiltIn && (activeOut?.transportType == .builtIn || activeOut?.uid == "BuiltInSpeakerDevice"))
+
+        Logger(subsystem: "app.anmol.anmolAudio", category: "ClosedLidEQ").notice(
+            "updateActiveEQIfNeeded: record=\(record.name, privacy: .public) uid=\(record.uid, privacy: .public) isLidClosed=\(isLidClosed) isCurrent=\(isCurrent) enabled=\(self.outputPreferences.isClosedLidEQEnabled(for: record.uid))"
+        )
+
+        guard isBuiltIn && isLidClosed && isCurrent else { return }
+
+        if let out = activeOut {
+            let preset = anmolAudio.resolvedPreset(
+                for: out,
+                isLidClosed: isLidClosed,
+                outputPreferences: outputPreferences,
+                presetCatalog: presetCatalog,
+                presetStore: presetStore,
+                devicePresetMemory: devicePresetMemory
+            )
+            if let preset {
+                Logger(subsystem: "app.anmol.anmolAudio", category: "ClosedLidEQ").notice(
+                    "Applying preset via closed lid toggle: \(preset.name, privacy: .public)"
+                )
+                engine.apply(preset: preset)
+            }
+        }
+    }
+
+    private func addNewClosedLidPreset(for record: OutputSelectionPreferences.KnownDeviceRecord) {
+        let presetName = presetStore.uniqueName(based: "\(record.name) Closed Lid")
+        let preset = EQPreset.blank(name: presetName)
+        presetStore.add(preset)
+        outputPreferences.setClosedLidCustomPresetID(preset.id, for: record.uid)
+        updateActiveEQIfNeeded(for: record)
         openWindow(id: "editor")
         NSApp.activate(ignoringOtherApps: true)
     }

@@ -382,14 +382,14 @@ private struct MenuBarLabel: View {
 
                 // Wire up onTopologyChange at launch so hardware changes (plug/unplug)
                 // restart or adjust the engine even before the popover has ever been opened.
-                deviceManager.onTopologyChange = { [weak e = engine, weak dm = deviceManager, weak pc = presetCatalog, weak ps = presetStore, weak dpm = devicePresetMemory] in
+                deviceManager.onTopologyChange = { [weak e = engine, weak dm = deviceManager, weak pc = presetCatalog, weak ps = presetStore, weak dpm = devicePresetMemory, weak op = outputPreferences] in
                     guard let engine = e, engine.isRunning else { return }
                     guard let output = dm?.selectedOutput else {
                         engine.stop()
                         return
                     }
-                    if let pc, let ps, let dpm {
-                        Self.applyPreset(for: output, engine: engine, presetCatalog: pc, presetStore: ps, devicePresetMemory: dpm)
+                    if let pc, let ps, let dpm, let op, let dm {
+                        Self.applyPreset(for: output, engine: engine, presetCatalog: pc, presetStore: ps, devicePresetMemory: dpm, outputPreferences: op, isLidClosed: dm.isLidClosed)
                     }
                     engine.start(output: output)
                 }
@@ -464,6 +464,19 @@ private struct MenuBarLabel: View {
                     engine.stop()
                 }
             }
+            .onChange(of: deviceManager.isLidClosed) { _, _ in
+                guard let output = deviceManager.selectedOutput else { return }
+                if output.transportType == .builtIn || output.uid == "BuiltInSpeakerDevice" {
+                    applyPreset(for: output)
+                }
+            }
+            .onChange(of: outputPreferences.knownDevices) { _, _ in
+                let isClosed = deviceManager.isLidClosed || ClamshellMonitor.isLidClosed
+                guard let output = deviceManager.selectedOutput else { return }
+                if (output.transportType == .builtIn || output.uid == "BuiltInSpeakerDevice") && isClosed {
+                    applyPreset(for: output)
+                }
+            }
             .onChange(of: outputPreferences.callHandlingMode) { _, _ in
                 engine.reEnumerateTapTargets()
             }
@@ -497,12 +510,15 @@ private struct MenuBarLabel: View {
     /// Resolution order: the per-device "last preset" memory wins, then the
     /// currently active preset (if already set and visible), then the first visible preset.
     private func applyPreset(for device: AudioDevice?) {
+        let isClosed = deviceManager.isLidClosed || ClamshellMonitor.isLidClosed
         Self.applyPreset(
             for: device ?? deviceManager.selectedOutput,
             engine: engine,
             presetCatalog: presetCatalog,
             presetStore: presetStore,
-            devicePresetMemory: devicePresetMemory
+            devicePresetMemory: devicePresetMemory,
+            outputPreferences: outputPreferences,
+            isLidClosed: isClosed
         )
     }
 
@@ -511,29 +527,26 @@ private struct MenuBarLabel: View {
         engine: EQEngine,
         presetCatalog: PresetCatalog,
         presetStore: PresetStore,
-        devicePresetMemory: DevicePresetMemory
+        devicePresetMemory: DevicePresetMemory,
+        outputPreferences: OutputSelectionPreferences,
+        isLidClosed: Bool
     ) {
-        let visible = visiblePresets(catalog: presetCatalog, store: presetStore)
-        let resolvedID: UUID? = {
-            if let device,
-               let lastID = devicePresetMemory.lastPresetID(for: device.uid),
-               visible.contains(where: { $0.id == lastID }) {
-                return lastID
-            }
-            if let currentID = engine.currentPreset?.id,
-               visible.contains(where: { $0.id == currentID }) {
-                return currentID
-            }
-            return visible.first?.id
-        }()
-        guard let id = resolvedID,
-              let preset = visible.first(where: { $0.id == id }) else {
-            launchLog.info("applyPreset: no resolvable preset (visible=\(visible.count))")
+        guard let preset = resolvedPreset(
+            for: device,
+            isLidClosed: isLidClosed,
+            outputPreferences: outputPreferences,
+            presetCatalog: presetCatalog,
+            presetStore: presetStore,
+            devicePresetMemory: devicePresetMemory
+        ) else {
+            launchLog.info("applyPreset: no resolvable preset")
             return
         }
-        if engine.currentPreset?.id == preset.id { return }
+        if engine.currentPreset?.id == preset.id && engine.currentPreset?.sameAudibleContent(as: preset) == true {
+            return
+        }
         engine.apply(preset: preset)
-        launchLog.info("Applied preset for device \(device?.name ?? "unknown", privacy: .public): \(preset.name, privacy: .public)")
+        launchLog.info("Applied preset for device \(device?.name ?? "unknown", privacy: .public): \(preset.name, privacy: .public) (lidClosed=\(isLidClosed))")
     }
 }
 

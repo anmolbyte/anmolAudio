@@ -81,6 +81,7 @@ extension EQPreset {
     /// canonical UUID is mirrored in `anmolAudio/Resources/presets.json` so PresetStore
     /// can identify it as the bundled baseline.
     static let flatID = UUID(uuidString: "C1996F66-CC88-4D92-8511-7407391A0BE2")!
+    static let clarityBoostID = UUID(uuidString: "A73B6F42-9D11-4E8C-8821-6A247D08E731")!
 
     static let flat = EQPreset(
         id: flatID,
@@ -95,6 +96,71 @@ extension EQPreset {
             EQBand(type: .highShelf, frequency: 10000, gain: 0, q: 0.71)
         ]
     )
+
+    /// Built-in clamshell acoustic compensation for MacBook built-in speakers.
+    /// When the lid is closed, the display panel muffles highs and creates cavity boxiness.
+    /// This curve restores high-frequency air (+4 dB @ 4 kHz shelf), cleans up boxy mids
+    /// (-1.5 dB @ 400 Hz), and preserves headroom with a -2 dB preamp.
+    static let clarityBoostDeltaBands: [EQBand] = [
+        EQBand(type: .peak,      frequency: 400,  gain: -1.5, q: 1.0),
+        EQBand(type: .peak,      frequency: 2500, gain: 1.0,  q: 1.0),
+        EQBand(type: .highShelf, frequency: 4000, gain: 4.0,  q: 0.71)
+    ]
+    static let clarityBoostPreampDelta: Float = -2.0
+
+    static let clarityBoost = EQPreset(
+        id: clarityBoostID,
+        name: "Clarity Boost",
+        headphone: "MacBook Built-in Speakers",
+        source: "anmolAudio",
+        preamp: -2.0,
+        bands: [
+            EQBand(type: .lowShelf,  frequency: 100,  gain: 0.0,  q: 0.71),
+            EQBand(type: .peak,      frequency: 400,  gain: -1.5, q: 1.0),
+            EQBand(type: .peak,      frequency: 2500, gain: 1.0,  q: 1.0),
+            EQBand(type: .highShelf, frequency: 4000, gain: 4.0,  q: 0.71)
+        ]
+    )
+
+    /// Returns a compound preset that applies Clarity Boost acoustic compensation on top of this base preset.
+    func applyingClarityBoostAddon(
+        treble: Float = 4.0,
+        boxiness: Float = -1.5,
+        presence: Float = 1.0,
+        preamp: Float = -2.0
+    ) -> EQPreset {
+        let compoundedPreamp = self.preamp + preamp
+        let deltaBands: [EQBand] = [
+            EQBand(type: .peak,      frequency: 400,  gain: boxiness, q: 1.0),
+            EQBand(type: .peak,      frequency: 2500, gain: presence, q: 1.0),
+            EQBand(type: .highShelf, frequency: 4000, gain: treble,   q: 0.71)
+        ]
+        let maxBaseBands = max(0, 20 - deltaBands.count)
+        let trimmedBaseBands = Array(self.bands.prefix(maxBaseBands))
+        let combinedBands = trimmedBaseBands + deltaBands
+
+        var u = self.id.uuid
+        u.0 ^= 0xCB
+        u.15 ^= 0x42
+        var pHash = treble.bitPattern ^ (boxiness.bitPattern &* 31) ^ (presence.bitPattern &* 1009) ^ (preamp.bitPattern &* 65521)
+        withUnsafeBytes(of: &pHash) { raw in
+            u.1 ^= raw[0]
+            u.2 ^= raw[1]
+            u.3 ^= raw[2]
+            u.4 ^= raw[3]
+        }
+        let compositeID = UUID(uuid: u)
+
+        return EQPreset(
+            id: compositeID,
+            name: "\(self.name) + Clarity Boost",
+            headphone: self.headphone,
+            source: "anmolAudio (Clamshell Addon)",
+            preamp: compoundedPreamp,
+            bands: combinedBands,
+            parentRef: self.parentRef
+        )
+    }
 
     /// Seed for a fully custom preset created from scratch — 10 log-spaced bands
     /// at unity gain spanning 30 Hz – 16 kHz. Low/high shelf at the edges, peaks

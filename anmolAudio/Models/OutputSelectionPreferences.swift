@@ -111,8 +111,23 @@ final class OutputSelectionPreferences: ObservableObject {
         }
     }
 
+    /// Mode for closed-lid equalizer on MacBook built-in speakers.
+    enum ClosedLidEQMode: String, Codable, CaseIterable, Identifiable {
+        case clarityBoost = "clarityBoost"
+        case custom = "custom"
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .clarityBoost: return "Clarity boost"
+            case .custom: return "Custom preset"
+            }
+        }
+    }
+
     /// Persistent record of every audio device anmolAudio has ever encountered.
-    struct KnownDeviceRecord: Codable, Identifiable {
+    struct KnownDeviceRecord: Codable, Identifiable, Equatable {
         var id: String { uid }
         let uid: String
         var name: String
@@ -140,6 +155,13 @@ final class OutputSelectionPreferences: ObservableObject {
         var maxVolumeLimit: Float?
         var isCrossfeedEnabled: Bool?
         var crossfeedStrength: Float?
+        var isClosedLidEQEnabled: Bool?
+        var closedLidEQMode: ClosedLidEQMode?
+        var closedLidCustomPresetID: UUID?
+        var clarityTrebleGain: Float?
+        var clarityBoxinessGain: Float?
+        var clarityPresenceGain: Float?
+        var clarityPreampDelta: Float?
     }
 
     static let lastOutputUIDKey = "anmolAudio.lastOutputDeviceUID"
@@ -707,6 +729,105 @@ final class OutputSelectionPreferences: ObservableObject {
         var list = knownDevices
         if let idx = list.firstIndex(where: { $0.uid == uid }) {
             list[idx].crossfeedStrength = max(0.0, min(1.0, value))
+            self.knownDevices = list
+        }
+    }
+
+    // MARK: - Closed Lid Equalizer (Built-in Speakers)
+
+    func isClosedLidEQEnabled(for uid: String) -> Bool {
+        knownDevices.first(where: { $0.uid == uid })?.isClosedLidEQEnabled ?? false
+    }
+
+    func setIsClosedLidEQEnabled(_ value: Bool, for uid: String) {
+        var list = knownDevices
+        if let idx = list.firstIndex(where: { $0.uid == uid }) {
+            list[idx].isClosedLidEQEnabled = value
+            self.knownDevices = list
+        }
+    }
+
+    func closedLidEQMode(for uid: String) -> ClosedLidEQMode {
+        knownDevices.first(where: { $0.uid == uid })?.closedLidEQMode ?? .clarityBoost
+    }
+
+    func setClosedLidEQMode(_ mode: ClosedLidEQMode, for uid: String) {
+        var list = knownDevices
+        if let idx = list.firstIndex(where: { $0.uid == uid }) {
+            list[idx].closedLidEQMode = mode
+            self.knownDevices = list
+        }
+    }
+
+    func closedLidCustomPresetID(for uid: String) -> UUID? {
+        knownDevices.first(where: { $0.uid == uid })?.closedLidCustomPresetID
+    }
+
+    func setClosedLidCustomPresetID(_ id: UUID?, for uid: String) {
+        var list = knownDevices
+        if let idx = list.firstIndex(where: { $0.uid == uid }) {
+            list[idx].closedLidCustomPresetID = id
+            self.knownDevices = list
+        }
+    }
+
+    // MARK: - Clarity Boost Customization (Built-in Speakers)
+
+    func clarityTrebleGain(for uid: String) -> Float {
+        knownDevices.first(where: { $0.uid == uid })?.clarityTrebleGain ?? 4.0
+    }
+
+    func setClarityTrebleGain(_ gain: Float, for uid: String) {
+        var list = knownDevices
+        if let idx = list.firstIndex(where: { $0.uid == uid }) {
+            list[idx].clarityTrebleGain = gain
+            self.knownDevices = list
+        }
+    }
+
+    func clarityBoxinessGain(for uid: String) -> Float {
+        knownDevices.first(where: { $0.uid == uid })?.clarityBoxinessGain ?? -1.5
+    }
+
+    func setClarityBoxinessGain(_ gain: Float, for uid: String) {
+        var list = knownDevices
+        if let idx = list.firstIndex(where: { $0.uid == uid }) {
+            list[idx].clarityBoxinessGain = gain
+            self.knownDevices = list
+        }
+    }
+
+    func clarityPresenceGain(for uid: String) -> Float {
+        knownDevices.first(where: { $0.uid == uid })?.clarityPresenceGain ?? 1.0
+    }
+
+    func setClarityPresenceGain(_ gain: Float, for uid: String) {
+        var list = knownDevices
+        if let idx = list.firstIndex(where: { $0.uid == uid }) {
+            list[idx].clarityPresenceGain = gain
+            self.knownDevices = list
+        }
+    }
+
+    func clarityPreampDelta(for uid: String) -> Float {
+        knownDevices.first(where: { $0.uid == uid })?.clarityPreampDelta ?? -2.0
+    }
+
+    func setClarityPreampDelta(_ delta: Float, for uid: String) {
+        var list = knownDevices
+        if let idx = list.firstIndex(where: { $0.uid == uid }) {
+            list[idx].clarityPreampDelta = delta
+            self.knownDevices = list
+        }
+    }
+
+    func resetClarityBoostToDefaults(for uid: String) {
+        var list = knownDevices
+        if let idx = list.firstIndex(where: { $0.uid == uid }) {
+            list[idx].clarityTrebleGain = nil
+            list[idx].clarityBoxinessGain = nil
+            list[idx].clarityPresenceGain = nil
+            list[idx].clarityPreampDelta = nil
             self.knownDevices = list
         }
     }

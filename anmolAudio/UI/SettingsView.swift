@@ -101,13 +101,9 @@ private struct GeneralSettingsTab: View {
                             toggleLaunchAtLogin(newValue)
                         }
 
-                    Divider()
-
                     Toggle("Start engine when anmolAudio launches", isOn: $startEngineOnLaunch)
                         .toggleStyle(.checkbox)
                         .help("Begin processing audio as soon as anmolAudio boots, instead of waiting for a manual start")
-
-                    Divider()
 
                     HStack {
                         Text("When output devices change")
@@ -126,8 +122,6 @@ private struct GeneralSettingsTab: View {
                         .help("How anmolAudio reacts when an output device connects or the system default changes")
                     }
 
-                    Divider()
-
                     HStack {
                         Text("When input devices change")
                         Spacer()
@@ -145,19 +139,13 @@ private struct GeneralSettingsTab: View {
                         .help("How anmolAudio reacts when a microphone or audio input connects or the system default changes")
                     }
 
-                    Divider()
-
                     Toggle("Auto-pause media on device change", isOn: $outputPreferences.autoPauseOnDeviceChange)
                         .toggleStyle(.checkbox)
                         .help("Automatically pauses media playback whenever the audio output destination changes or disconnects")
 
-                    Divider()
-
                     Toggle("Auto-mute on device change", isOn: $outputPreferences.autoMuteOnDeviceChange)
                         .toggleStyle(.checkbox)
                         .help("Mutes the new audio output device when the playback destination changes or disconnects")
-
-                    Divider()
 
                     VStack(alignment: .leading, spacing: 6) {
                         Toggle("Safe volume on connect", isOn: $outputPreferences.safeVolumeOnConnect)
@@ -200,8 +188,6 @@ private struct GeneralSettingsTab: View {
                         }
                     }
 
-                    Divider()
-
                     VStack(alignment: .leading, spacing: 10) {
                         Toggle("Pause music while on call", isOn: $outputPreferences.pauseMusicOnCall)
                             .toggleStyle(.checkbox)
@@ -225,25 +211,17 @@ private struct GeneralSettingsTab: View {
                         }
                     }
 
-                    Divider()
-
                     Toggle("Mute on crash", isOn: $outputPreferences.muteOnCrash)
                         .toggleStyle(.checkbox)
                         .help("Immediately mutes hardware volume if the application terminates unexpectedly")
-
-                    Divider()
 
                     Toggle("Pause media on crash", isOn: $outputPreferences.pauseOnCrash)
                         .toggleStyle(.checkbox)
                         .help("Immediately pauses media playback if the application terminates unexpectedly")
 
-                    Divider()
-
                     Toggle("Disable transparency", isOn: $disableTransparency)
                         .toggleStyle(.checkbox)
                         .help("Use solid opaque backgrounds instead of blurred glass effects")
-
-                    Divider()
 
                     BurnInSection(tracker: burnInTracker, deviceManager: deviceManager)
                 }
