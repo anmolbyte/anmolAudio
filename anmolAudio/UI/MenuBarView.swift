@@ -138,10 +138,6 @@ struct MenuBarView: View {
 
     private var authorizedBody: some View {
         VStack(alignment: .leading, spacing: 12) {
-            header
-
-            Divider()
-
             if suggestion != nil {
                 suggestionBanner
             } else if let deviceName = noMatchesNotice {
@@ -309,18 +305,6 @@ struct MenuBarView: View {
 
     // MARK: - Sections
 
-    private var header: some View {
-        HStack(spacing: 8) {
-            anmolAudioMark()
-                .frame(width: 26, height: 26)
-            VStack(alignment: .leading, spacing: 0) {
-                Text("anmolAudio").font(.headline)
-                Text("Parametric EQ for headphones")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
 
     // MARK: - Suggestion banner
 
