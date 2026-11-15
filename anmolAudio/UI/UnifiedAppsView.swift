@@ -375,10 +375,15 @@ private struct AppRowView: View {
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .center)
                 } else {
-                    Slider(value: Binding(
-                        get: { Double(volume) },
-                        set: { onVolumeChange(Float($0)) }
-                    ), in: 0...1.5)
+                    EarTrumpetSlider(
+                        volume: Binding(
+                            get: { volume },
+                            set: { onVolumeChange(Float($0)) }
+                        ),
+                        peakLevel: 0.0,
+                        isMuted: isMuted,
+                        isBypassed: isBypassed
+                    )
                     .frame(width: 90)
 
                     Text(isMuted ? "Muted" : "\(Int(round(volume * 100)))%")

@@ -555,7 +555,7 @@ struct MenuBarView: View {
                     title: "Crossfeed",
                     systemImage: "headphones",
                     isActive: isXfeed,
-                    helpText: "Toggle Bauer BS2B headphone crossfeed for \(current.name)"
+                    helpText: "Toggle \(outputPreferences.crossfeedType(for: current.uid).title) crossfeed for \(current.name)"
                 ) {
                     withAnimation(.easeInOut(duration: 0.18)) {
                         outputPreferences.setIsCrossfeedEnabled(!isXfeed, for: current.uid)
@@ -572,6 +572,7 @@ struct MenuBarView: View {
     private var crossfeedSection: some View {
         if let current = deviceManager.selectedOutput,
            outputPreferences.isCrossfeedEnabled(for: current.uid) {
+            let currentType = outputPreferences.crossfeedType(for: current.uid)
             VStack(alignment: .leading, spacing: 5) {
                 HStack {
                     HStack(spacing: 4) {
@@ -584,6 +585,39 @@ struct MenuBarView: View {
                     }
 
                     Spacer()
+
+                    // Algorithm Selector Dropdown
+                    Menu {
+                        ForEach(OutputSelectionPreferences.CrossfeedType.allCases) { type in
+                            Button {
+                                outputPreferences.setCrossfeedType(type, for: current.uid)
+                                engine.updateChannelRouting()
+                            } label: {
+                                HStack {
+                                    Text(type.title)
+                                    if type == currentType {
+                                        Spacer()
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 2) {
+                            Text(currentType.shortTitle)
+                                .font(.caption2.weight(.medium))
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 8))
+                        }
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.12))
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help(currentType.detail)
 
                     // Entry field with percentage
                     HStack(spacing: 2) {
@@ -619,7 +653,7 @@ struct MenuBarView: View {
                         .font(.system(size: 9))
                         .foregroundStyle(.secondary)
 
-                    Slider(
+                    SleekSlider(
                         value: Binding(
                             get: { Double(outputPreferences.crossfeedStrength(for: current.uid)) },
                             set: {
@@ -905,7 +939,7 @@ struct MenuBarView: View {
                         .foregroundStyle(inputPreferences.isSupremeMicMuted ? .red : .secondary)
                         .frame(width: labelColumnWidth, alignment: .leading)
 
-                    Slider(
+                    SleekSlider(
                         value: Binding(
                             get: { Double(liveVol) },
                             set: { newVal in
@@ -914,7 +948,8 @@ struct MenuBarView: View {
                                 inputPreferences.setLastVolume(clamped, for: dev.uid)
                             }
                         ),
-                        in: 0.0...1.0
+                        in: 0.0...1.0,
+                        isMuted: inputPreferences.isSupremeMicMuted
                     )
                     .disabled(inputPreferences.isSupremeMicMuted)
 

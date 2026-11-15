@@ -76,7 +76,7 @@ final class EQEngine: ObservableObject {
     /// and held until the engine stops or the user picks a different output
     /// device with a different preferred rate. `activeSampleRate` ≠ this is
     /// the steady state during hi-res streaming.
-    private var halSampleRate: Double?
+    private(set) var halSampleRate: Double?
     /// Output device the engine is currently driving, or nil when idle.
     /// Published so observers (e.g. `BurnInTracker`) can react to rebinds
     /// without polling.
@@ -259,38 +259,23 @@ final class EQEngine: ObservableObject {
     func start(output: AudioDevice) {
         log.info("start output=\(output.name)/\(output.uid) prev=\(self.activeOutput?.uid ?? "nil") running=\(self.isRunning)")
 
-        // Fast no-op: if the engine is already running on this exact device,
+        // Fast no-op: if the engine is already running on this exact device instance (same UID and same AudioDeviceID),
         // do not touch the HAL output or process tap. Tearing down or rebinding
         // while audio is playing causes temporary unmuting and audio blasting.
-        if isRunning, activeOutput?.uid == output.uid, halOutput.deviceID == output.id {
-            log.info("start: already running on \(output.name) — no-op")
+        if isRunning, activeOutput?.uid == output.uid, activeOutput?.id == output.id, halOutput.deviceID == output.id {
+            log.info("start: already running on \(output.name) (id=\(output.id)) — no-op")
             return
         }
 
-        // If the engine is running but the requested output is a different
-        // device, we MUST do a full restart. The process tap rides a private
-        // aggregate whose MainSubDevice is the system default output, captured
-        // at tap-creation time (see ProcessTapInput.prepare). When the
-        // underlying hardware topology changes, the tap silently loses its
-        // ability to mute and capture target processes; rebinding just the
-        // output leaves that broken tap in place, so audio bypasses anmolAudio.
-        // Compare by UID, not the recyclable AudioDeviceID — an unplug/replug
-        // can hand a device a fresh ID, and DeviceManager already treats UID
-        // as the stable device identity everywhere.
-        if isRunning, activeOutput?.uid != output.uid {
-            log.info("Output device changed; forcing full tap rebuild.")
+        // If the engine is running but the output device changed (either a different device
+        // or the same physical device replugged/woken with a new AudioDeviceID), we MUST do a full restart.
+        // The process tap rides a private aggregate whose MainSubDevice is bound to this device.
+        // When hardware disconnects or reconnects, CoreAudio invalidates the aggregate's subdevice;
+        // rebinding just HALOutput leaves a dead tap in place, causing total silence.
+        if isRunning {
+            log.info("Output device changed (\(self.activeOutput?.name ?? "none") id=\(self.activeOutput?.id ?? 0) → \(output.name) id=\(output.id)); forcing full tap rebuild.")
             fullStart(output: output)
             return
-        }
-
-        // Fast path: engine is already running and the output device is the SAME.
-        // This handles spurious "start" calls (e.g. topology notifications that
-        // preserve the selection) without bouncing the whole engine.
-        if isRunning, tapInput.deviceID != 0 {
-            if rebindOutput(output: output) {
-                return
-            }
-            log.info("Fast-path output rebind failed; falling back to full restart")
         }
 
         fullStart(output: output)
@@ -428,7 +413,12 @@ final class EQEngine: ObservableObject {
             let excludedBundleIDs = effectiveExcludedBundleIDs
             lastEffectiveExcludedBundleIDs = excludedBundleIDs
             let volumes = appVolumeStore?.volumes ?? [:]
-            let prepared = try tapInput.prepare(excludedBundleIDs: excludedBundleIDs, appVolumes: volumes)
+            let prepared = try tapInput.prepare(
+                outputDeviceUID: output.uid,
+                outputDeviceID: output.id,
+                excludedBundleIDs: excludedBundleIDs,
+                appVolumes: volumes
+            )
             inputDeviceID = prepared.deviceID
             tapSampleRate = prepared.sampleRate
             activeSampleRate = tapSampleRate
@@ -727,25 +717,49 @@ final class EQEngine: ObservableObject {
         // takes effect without restarting the engine.
         processListListener = AudioProcessListChangeListener { [weak self] in
             Task { @MainActor in
-                self?.scheduleTapTargetCheck()
+                self?.handleProcessListChange()
             }
         }
     }
 
     // MARK: - Following apps that launch mid-session
 
-    /// Debounce on process-list notifications: an app registers several
-    /// process objects in quick succession as it warms up, and we only want
-    /// to look once they've settled.
-    private static let tapTargetCheckDebounce: TimeInterval = 1.0
+    /// Debounce on process-list notifications for silent background processes:
+    /// an app registers several process objects in quick succession as it warms up,
+    /// and we want to look once they've settled.
+    private static let tapTargetCheckDebounce: TimeInterval = 0.5
     /// Floor on the spacing between two automatic tap rebuilds.
-    private static let tapRefreshMinInterval: TimeInterval = 5.0
+    private static let tapRefreshMinInterval: TimeInterval = 3.0
+
+    /// Inspects the process list as soon as Core Audio notifies us of a change.
+    /// If an untapped process is already producing audio or is an urgent system
+    /// preview service (QuickLook), it triggers an immediate 0ms fast-path rebuild.
+    private func handleProcessListChange() {
+        guard isRunning, Self.followNewAudioAppsEnabled else { return }
+        let untapped = untappedProcessObjects()
+        guard !untapped.isEmpty else { return }
+
+        let audible = untapped.contains { AudioProcessInfo.isRunningOutput($0) }
+        let isPreview = untapped.contains { obj in
+            guard let bid = AudioProcessInfo.bundleID(for: obj)?.lowercased() else { return false }
+            return bid.contains("quicklook") || bid.contains("preview")
+        }
+
+        if audible || isPreview {
+            log.info("Urgent untapped process (audible=\(audible), preview=\(isPreview)); triggering instant tap rebuild")
+            pendingTapTargetCheck?.cancel()
+            pendingTapTargetCheck = nil
+            refreshTapTargetsIfNeeded(immediate: true)
+        } else {
+            scheduleTapTargetCheck()
+        }
+    }
 
     private func scheduleTapTargetCheck() {
         pendingTapTargetCheck?.cancel()
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
-                self?.refreshTapTargetsIfNeeded()
+                self?.refreshTapTargetsIfNeeded(immediate: false)
             }
         }
         pendingTapTargetCheck = work
@@ -755,7 +769,7 @@ final class EQEngine: ObservableObject {
     /// Rebuild the tap when audio-producing processes have appeared since it
     /// was created.
     ///
-    /// Called from the process-list listener (debounced) and from the
+    /// Called from the process-list listener (debounced or fast-path) and from the
     /// diagnostic tick, which covers the case the listener can't see: a
     /// process that registered before the tap noticed it, then started
     /// playing later without any further list change.
@@ -764,22 +778,29 @@ final class EQEngine: ObservableObject {
     /// that merely shows up. We rebuild only while our own output is silent,
     /// where the gap is inaudible and Core Audio's temporary tap teardown
     /// cannot blast the user with unattenuated audio.
-    private func refreshTapTargetsIfNeeded() {
+    private func refreshTapTargetsIfNeeded(immediate: Bool = false) {
         guard isRunning, Self.followNewAudioAppsEnabled else { return }
-        guard Date() >= tapRefreshCooldownUntil else { return }
+        if !immediate {
+            guard Date() >= tapRefreshCooldownUntil else { return }
+        }
         let untapped = untappedProcessObjects()
         guard !untapped.isEmpty else { return }
         let audible = untapped.contains { AudioProcessInfo.isRunningOutput($0) }
-        // CRITICAL AUDIO SAFETY: NEVER restart the audio engine if the new processes
-        // are silent/idle, and NEVER restart while the user is actively listening to audio!
-        guard audible else { return }
+        let isPreview = untapped.contains { obj in
+            guard let bid = AudioProcessInfo.bundleID(for: obj)?.lowercased() else { return false }
+            return bid.contains("quicklook") || bid.contains("preview")
+        }
+        // Safety guard: only refresh if the new processes are audible or are preview services
+        guard audible || isPreview else { return }
+        // CRITICAL AUDIO SAFETY: NEVER restart the audio engine while the user is actively listening to audio!
         guard !isPlayingAudio && outputIsSilent else { return }
-        tapRefreshCooldownUntil = Date().addingTimeInterval(Self.tapRefreshMinInterval)
-        log.info("Tap is missing \(untapped.count) audible process(es); rebuilding while silent and idle")
+        let shouldBeImmediate = immediate || audible || isPreview
+        tapRefreshCooldownUntil = Date().addingTimeInterval(shouldBeImmediate ? 1.0 : Self.tapRefreshMinInterval)
+        log.info("Tap is missing \(untapped.count) process(es) (audible=\(audible), preview=\(isPreview)); rebuilding while silent and idle (immediate=\(shouldBeImmediate))")
         // force: the cooldown exists to damp restart loops from system events;
         // this path is already rate-limited by `tapRefreshCooldownUntil`, and
         // every rebuild strictly grows the target set, so it converges.
-        scheduleRestart(reason: "audio process appeared after tap creation", force: true)
+        scheduleRestart(reason: "audio process appeared after tap creation", force: true, immediate: shouldBeImmediate)
     }
 
     /// Process objects that exist now but weren't targets when the current tap
@@ -1025,13 +1046,13 @@ final class EQEngine: ObservableObject {
         processListListener = nil
     }
 
-    private func scheduleRestart(reason: String, force: Bool = false) {
+    private func scheduleRestart(reason: String, force: Bool = false, immediate: Bool = false) {
         guard isRunning, activeOutput != nil else { return }
         if !force, Date() < restartCooldownUntil {
             log.info("Ignoring \(reason) during cooldown")
             return
         }
-        log.info("Scheduling engine restart: \(reason)")
+        log.info("Scheduling engine restart: \(reason) (immediate=\(immediate))")
         // Begin the fade-out *now*, not in the debounced work item. The
         // 150 ms debounce gives HALOutput plenty of callbacks to drain the
         // ramp before the actual teardown starts — by the time we reset the
@@ -1051,7 +1072,13 @@ final class EQEngine: ObservableObject {
             }
         }
         pendingRestart = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+        if immediate || outputIsSilent {
+            // When output is already silent or immediate rebuild is required,
+            // there is no active audio to fade out — execute immediately to prevent un-attenuated audio leaks.
+            work.perform()
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+        }
     }
 
     /// Rebuild the process tap so a changed exclusion list takes effect.
@@ -1161,10 +1188,11 @@ final class EQEngine: ObservableObject {
         let pan = outputPreferences.pan(for: activeOutput.uid)
         let crossfeedOn = outputPreferences.isCrossfeedEnabled(for: activeOutput.uid)
         let crossfeedStrength = outputPreferences.crossfeedStrength(for: activeOutput.uid)
+        let crossfeedType = outputPreferences.crossfeedType(for: activeOutput.uid)
 
         eqProcessor.setChannelRouting(isMono: mono, isChannelSwap: swap)
         eqProcessor.setPan(pan)
-        eqProcessor.setCrossfeed(enabled: crossfeedOn, strength: crossfeedStrength)
+        eqProcessor.setCrossfeed(enabled: crossfeedOn, strength: crossfeedStrength, type: crossfeedType)
     }
 
     func updateBand(index: Int, band: EQBand) {

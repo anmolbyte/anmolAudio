@@ -73,6 +73,10 @@ enum AudioProcessInfo {
                     return "com.apple.telephonyutilities.callservicesd"
                 } else if name == "TelephonyUtilities" {
                     return "com.apple.TelephonyUtilities"
+                } else if name == "QuickLookUIService" || name.hasPrefix("QuickLook") {
+                    return "com.apple.quicklook.QuickLookUIService"
+                } else if name == "com.apple.quicklook.ThumbnailsAgent" || name.contains("ThumbnailsAgent") {
+                    return "com.apple.quicklook.ThumbnailsAgent"
                 }
             }
         }

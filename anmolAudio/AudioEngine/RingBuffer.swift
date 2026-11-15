@@ -57,6 +57,15 @@ final class StereoFloatRingBuffer {
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
 
+        // Low-latency drift cap: If the reader (HAL output) stalled, lagged, or jittered
+        // (common on Bluetooth packet delays or system sleep/wake) and the backlog exceeds
+        // ~85 ms (4096 frames), advance readIdx forward so audio never permanently lags behind
+        // video, gaming, or UI interactions.
+        let maxLatencyFrames = 4096
+        if writeIdx - readIdx > maxLatencyFrames {
+            readIdx = writeIdx - (maxLatencyFrames / 2)
+        }
+
         let available = capacity - (writeIdx - readIdx)
         let n = min(available, frames)
         if n <= 0 { return 0 }

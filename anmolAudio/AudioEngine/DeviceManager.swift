@@ -12,7 +12,7 @@ final class DeviceManager: ObservableObject {
     @Published var selectedOutput: AudioDevice? {
         didSet {
             guard let newOutput = selectedOutput else { return }
-            guard newOutput.uid != oldValue?.uid else { return }
+            guard newOutput.uid != oldValue?.uid || newOutput.id != oldValue?.id else { return }
             preferences.lastOutputUID = newOutput.uid
             syncSystemDefaultIfNeeded(to: newOutput)
         }
@@ -23,7 +23,7 @@ final class DeviceManager: ObservableObject {
     @Published var selectedInput: AudioDevice? {
         didSet {
             guard let newInput = selectedInput else { return }
-            guard newInput.uid != oldValue?.uid else { return }
+            guard newInput.uid != oldValue?.uid || newInput.id != oldValue?.id else { return }
             inputPreferences.lastInputUID = newInput.uid
             syncSystemDefaultInputIfNeeded(to: newInput)
             applyInputPreferences(for: newInput)
@@ -188,7 +188,7 @@ final class DeviceManager: ObservableObject {
             let remembered = preferences.lastOutputUID
                 .flatMap { uid in outs.first { $0.uid == uid && preferences.effectivePolicy(for: $0) != .ignored } }
             let systemDefault = CoreAudioDevices.defaultOutput()
-                .flatMap { def in outs.first { $0.id == def.id && preferences.effectivePolicy(for: $0) == .auto } }
+                .flatMap { def in outs.first { ($0.id == def.id || $0.uid == def.uid) && preferences.effectivePolicy(for: $0) == .auto } }
             let firstValid = outs.first(where: { preferences.effectivePolicy(for: $0) != .ignored })
             let preferred: AudioDevice?
             if preferences.followsSystemDefault {

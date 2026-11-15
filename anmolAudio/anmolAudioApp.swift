@@ -391,6 +391,7 @@ private struct MenuBarLabel: View {
                     if let pc, let ps, let dpm, let op, let dm {
                         Self.applyPreset(for: output, engine: engine, presetCatalog: pc, presetStore: ps, devicePresetMemory: dpm, outputPreferences: op, isLidClosed: dm.isLidClosed)
                     }
+                    engine.updateChannelRouting()
                     engine.start(output: output)
                 }
 

@@ -467,7 +467,7 @@ struct DevicesSettingsView: View {
                                     Text("Cap")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
-                                    Slider(
+                                    SleekSlider(
                                         value: Binding(
                                             get: { Double(outputPreferences.safeVolumeLevel(for: record.uid)) },
                                             set: { outputPreferences.setSafeVolumeLevel(Float($0), for: record.uid) }
@@ -519,7 +519,7 @@ struct DevicesSettingsView: View {
                                     Text("Ceiling")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
-                                    Slider(
+                                    SleekSlider(
                                         value: Binding(
                                             get: { Double(outputPreferences.maxVolumeLimit(for: record.uid)) },
                                             set: { outputPreferences.setMaxVolumeLimit(Float($0), for: record.uid) }
@@ -618,7 +618,7 @@ struct DevicesSettingsView: View {
                                     .font(.caption2.weight(.bold))
                                     .foregroundStyle(.tertiary)
 
-                                Slider(
+                                SleekSlider(
                                     value: Binding(
                                         get: { Double(outputPreferences.pan(for: record.uid)) },
                                         set: {
@@ -628,7 +628,8 @@ struct DevicesSettingsView: View {
                                             }
                                         }
                                     ),
-                                    in: -1.0...1.0
+                                    in: -1.0...1.0,
+                                    isBipolar: true
                                 )
 
                                 Text("R")
@@ -817,14 +818,15 @@ struct DevicesSettingsView: View {
                             }
                         }
                     } else {
-                        // Bauer Headphone Crossfeed
+                        // Headphone Crossfeed
                         VStack(alignment: .leading, spacing: 8) {
                             let isCrossfeedOn = outputPreferences.isCrossfeedEnabled(for: record.uid)
+                            let currentType = outputPreferences.crossfeedType(for: record.uid)
                             Text("Headphone Crossfeed")
                                 .font(.caption.weight(.bold))
                                 .foregroundStyle(.secondary)
 
-                            Toggle("Enable Crossfeed (Bauer BS2B)", isOn: Binding(
+                            Toggle("Enable Crossfeed", isOn: Binding(
                                 get: { outputPreferences.isCrossfeedEnabled(for: record.uid) },
                                 set: {
                                     outputPreferences.setIsCrossfeedEnabled($0, for: record.uid)
@@ -834,54 +836,77 @@ struct DevicesSettingsView: View {
                                 }
                             ))
                             .toggleStyle(.checkbox)
-                            .help("Blends low-frequency spatial cues between channels to reduce headphone listening fatigue.")
+                            .help("Blends acoustic spatial cues between channels to reduce headphone listening fatigue.")
 
                             if isCrossfeedOn {
-                                HStack(spacing: 8) {
-                                    Text("Strength")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-
-                                    Slider(
-                                        value: Binding(
-                                            get: { Double(outputPreferences.crossfeedStrength(for: record.uid)) },
-                                            set: {
-                                                outputPreferences.setCrossfeedStrength(Float($0), for: record.uid)
-                                                if engine.activeOutput?.uid == record.uid {
-                                                    engine.updateChannelRouting()
-                                                }
+                                VStack(alignment: .leading, spacing: 8) {
+                                    // Algorithm Picker
+                                    Picker("Algorithm", selection: Binding(
+                                        get: { outputPreferences.crossfeedType(for: record.uid) },
+                                        set: { newType in
+                                            outputPreferences.setCrossfeedType(newType, for: record.uid)
+                                            if engine.activeOutput?.uid == record.uid {
+                                                engine.updateChannelRouting()
                                             }
-                                        ),
-                                        in: 0.0...1.0
-                                    )
+                                        }
+                                    )) {
+                                        ForEach(OutputSelectionPreferences.CrossfeedType.allCases) { type in
+                                            Text(type.title).tag(type)
+                                        }
+                                    }
+                                    .pickerStyle(.segmented)
 
-                                    HStack(spacing: 1) {
-                                        TextField(
-                                            "",
+                                    Text(currentType.detail)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+
+                                    HStack(spacing: 8) {
+                                        Text("Strength")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+
+                                        SleekSlider(
                                             value: Binding(
-                                                get: { Int(round(outputPreferences.crossfeedStrength(for: record.uid) * 100)) },
-                                                set: { newVal in
-                                                    let clamped = max(0, min(100, newVal))
-                                                    outputPreferences.setCrossfeedStrength(Float(clamped) / 100.0, for: record.uid)
+                                                get: { Double(outputPreferences.crossfeedStrength(for: record.uid)) },
+                                                set: {
+                                                    outputPreferences.setCrossfeedStrength(Float($0), for: record.uid)
                                                     if engine.activeOutput?.uid == record.uid {
                                                         engine.updateChannelRouting()
                                                     }
                                                 }
                                             ),
-                                            format: .number
+                                            in: 0.0...1.0
                                         )
-                                        .textFieldStyle(.plain)
-                                        .font(.caption.monospacedDigit())
-                                        .multilineTextAlignment(.trailing)
-                                        .frame(width: 32)
-                                        .padding(.horizontal, 4)
-                                        .padding(.vertical, 2)
-                                        .background(Color(nsColor: .controlBackgroundColor))
-                                        .clipShape(RoundedRectangle(cornerRadius: 4))
 
-                                        Text("%")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
+                                        HStack(spacing: 1) {
+                                            TextField(
+                                                "",
+                                                value: Binding(
+                                                    get: { Int(round(outputPreferences.crossfeedStrength(for: record.uid) * 100)) },
+                                                    set: { newVal in
+                                                        let clamped = max(0, min(100, newVal))
+                                                        outputPreferences.setCrossfeedStrength(Float(clamped) / 100.0, for: record.uid)
+                                                        if engine.activeOutput?.uid == record.uid {
+                                                            engine.updateChannelRouting()
+                                                        }
+                                                    }
+                                                ),
+                                                format: .number
+                                            )
+                                            .textFieldStyle(.plain)
+                                            .font(.caption.monospacedDigit())
+                                            .multilineTextAlignment(.trailing)
+                                            .frame(width: 32)
+                                            .padding(.horizontal, 4)
+                                            .padding(.vertical, 2)
+                                            .background(Color(nsColor: .controlBackgroundColor))
+                                            .clipShape(RoundedRectangle(cornerRadius: 4))
+
+                                            Text("%")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
                                     }
                                 }
                                 .padding(.leading, 18)
@@ -949,7 +974,12 @@ struct DevicesSettingsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .frame(width: 155, alignment: .leading)
-            Slider(value: value, in: range, step: step)
+            SleekSlider(
+                value: value,
+                in: range,
+                step: step,
+                isBipolar: (range.lowerBound < 0 && range.upperBound > 0)
+            )
             Text(formatClarityDB(Float(value.wrappedValue)))
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
@@ -1227,7 +1257,7 @@ struct DevicesSettingsView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .frame(width: 44, alignment: .leading)
-                            Slider(
+                            SleekSlider(
                                 value: Binding(
                                     get: { Double(currentGain) },
                                     set: { newVal in
@@ -1280,7 +1310,7 @@ struct DevicesSettingsView: View {
                                 .font(.caption)
                                 .foregroundStyle(isEnforced ? .primary : .secondary)
                                 .frame(width: 44, alignment: .leading)
-                            Slider(
+                            SleekSlider(
                                 value: Binding(
                                     get: { Double(maxLimit) },
                                     set: { inputPreferences.setMaxVolumeLimit(Float($0), for: record.uid) }

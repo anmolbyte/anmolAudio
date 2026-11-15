@@ -37,6 +37,9 @@ final class ProcessTapInput {
     /// the tap was created and rebuild for them.
     private(set) var tappedProcessObjects: Set<AudioObjectID> = []
 
+    /// True when Tap 0 is a global exclusion tap (capturing all newly spawned apps automatically).
+    private(set) var isGlobalTap: Bool = false
+
     private var tapIDs: [AudioObjectID] = []
     private var procID: AudioDeviceIOProcID?
 
@@ -101,10 +104,14 @@ final class ProcessTapInput {
     /// Creates the process taps and a private aggregate device that wraps them. Returns the
     /// aggregate device ID and its nominal sample rate (which follows the tap).
     ///
+    /// `outputDeviceUID`: Explicit UID of the target output device to anchor the aggregate device clock.
+    /// `outputDeviceID`: AudioDeviceID of the target output device.
     /// `excludedBundleIDs`: Apps that completely bypass anmolAudio (e.g. Call App or DAW).
     /// `appVolumes`: Per-app volume and mute settings. Apps with non-neutral volume receive
     /// dedicated taps with real-time gain multipliers.
     func prepare(
+        outputDeviceUID: String? = nil,
+        outputDeviceID: AudioDeviceID? = nil,
         excludedBundleIDs: Set<String> = [],
         appVolumes: [String: AppVolume] = [:]
     ) throws -> (deviceID: AudioDeviceID, sampleRate: Double) {
@@ -161,7 +168,13 @@ final class ProcessTapInput {
                 || (NSRunningApplication(processIdentifier: processPid)?.activationPolicy == .regular)
             let hasCustomVolume = (rawBid != nil && appVolumes[rawBid!] != nil)
 
-            if let bid = rawBid, !bid.isEmpty, (isRegularApp || hasCustomVolume) {
+            let isSystemHelper = rawBid != nil && (
+                rawBid!.lowercased().contains("quicklook") ||
+                rawBid!.lowercased().contains("thumbnailsagent") ||
+                rawBid!.lowercased().contains("systemsoundserverd")
+            )
+
+            if let bid = rawBid, !bid.isEmpty, ((isRegularApp && !isSystemHelper) || hasCustomVolume) {
                 appProcessesByBundleID[bid, default: []].append(obj)
             } else {
                 systemProcesses.append(obj)
@@ -257,10 +270,28 @@ final class ProcessTapInput {
         }
 
         // 4. Build the aggregate device wrapping all taps.
-        let mainSubDevice = try Self.systemDefaultOutput()
-        let mainSubDeviceUID = mainSubDevice.uid
+        // Explicitly clock to the intended output device if specified. This guarantees
+        // the private aggregate clock matches HALOutput and the target device immediately,
+        // eliminating the race condition where macOS has not yet completed switching
+        // the asynchronous default output device.
+        var mainSubDeviceID: AudioDeviceID = outputDeviceID ?? 0
+        var candidateUID = outputDeviceUID
+        if candidateUID == nil || candidateUID?.isEmpty == true || mainSubDeviceID == 0 {
+            if let def = try? Self.systemDefaultOutput() {
+                if candidateUID == nil || candidateUID?.isEmpty == true {
+                    candidateUID = def.uid
+                }
+                if mainSubDeviceID == 0 {
+                    mainSubDeviceID = def.id
+                }
+            }
+        }
+        guard let mainSubDeviceUID = candidateUID, !mainSubDeviceUID.isEmpty else {
+            throw CoreAudioError.osStatus(-1, "Unable to determine main sub-device UID for aggregate")
+        }
+
         let aggregateUID = "app.anmol.anmolAudio.aggregate.\(UUID().uuidString)"
-        let aggregateDescription: [String: Any] = [
+        var aggregateDescription: [String: Any] = [
             kAudioAggregateDeviceNameKey as String: "anmolAudio System Tap (private)",
             kAudioAggregateDeviceUIDKey as String: aggregateUID,
             kAudioAggregateDeviceMainSubDeviceKey as String: mainSubDeviceUID,
@@ -274,7 +305,19 @@ final class ProcessTapInput {
         ]
 
         var newAggregateID: AudioDeviceID = 0
-        let aggStatus = AudioHardwareCreateAggregateDevice(aggregateDescription as CFDictionary, &newAggregateID)
+        var aggStatus = AudioHardwareCreateAggregateDevice(aggregateDescription as CFDictionary, &newAggregateID)
+        if aggStatus != noErr, let fallback = try? Self.systemDefaultOutput(), fallback.uid != mainSubDeviceUID {
+            log.warning("AudioHardwareCreateAggregateDevice failed with target UID \(mainSubDeviceUID) (status \(aggStatus)); retrying with system default \(fallback.uid)")
+            aggregateDescription[kAudioAggregateDeviceMainSubDeviceKey as String] = fallback.uid
+            aggregateDescription[kAudioAggregateDeviceSubDeviceListKey as String] = [
+                [kAudioSubDeviceUIDKey as String: fallback.uid]
+            ]
+            aggStatus = AudioHardwareCreateAggregateDevice(aggregateDescription as CFDictionary, &newAggregateID)
+            if aggStatus == noErr {
+                mainSubDeviceID = fallback.id
+            }
+        }
+
         if aggStatus != noErr {
             for t in newTapIDs { AudioHardwareDestroyProcessTap(t) }
             for t in oldTapIDs { AudioHardwareDestroyProcessTap(t) }
@@ -306,7 +349,7 @@ final class ProcessTapInput {
         self.tapIDs = newTapIDs
         self.deviceID = newAggregateID
         self.tappedProcessObjects = Set(validProcesses)
-        self.tapBufferStartIndex = Self.inputBufferCount(of: mainSubDevice.id)
+        self.tapBufferStartIndex = Self.inputBufferCount(of: mainSubDeviceID)
         self.processesByBundleID = allProcessesByBundleID
 
         // Seamless handoff: teardown previous taps & aggregate now that the new taps are active.
@@ -422,6 +465,7 @@ final class ProcessTapInput {
 
     private func teardownTapAndAggregate() throws {
         tappedProcessObjects = []
+        isGlobalTap = false
         tapBufferStartIndex = 0
         slotCount = 0
         slotBundleIDs = []

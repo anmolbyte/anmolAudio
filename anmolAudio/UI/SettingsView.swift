@@ -1,6 +1,8 @@
+import AppKit
 import SwiftUI
 import ServiceManagement
 import OSLog
+import UniformTypeIdentifiers
 
 private let settingsLog = Logger(subsystem: "app.anmol.anmolAudio", category: "Settings")
 
@@ -51,7 +53,12 @@ struct SettingsView: View {
             )
             .tabItem { Label("Apps", systemImage: "square.stack.3d.up") }
 
-            SyncSettingsTab(syncSettings: syncSettings, presetStore: presetStore)
+            SyncSettingsTab(
+                syncSettings: syncSettings,
+                presetStore: presetStore,
+                deviceManager: deviceManager,
+                engine: engine
+            )
             .tabItem { Label("Sync", systemImage: "icloud") }
         }
         .frame(
@@ -279,10 +286,14 @@ private struct GeneralSettingsTab: View {
 private struct SyncSettingsTab: View {
     @ObservedObject var syncSettings: PresetSyncSettings
     @ObservedObject var presetStore: PresetStore
+    @ObservedObject var deviceManager: DeviceManager
+    @ObservedObject var engine: EQEngine
 
     @State private var iCloudAvailable: Bool = PresetStore.iCloudIsAvailable()
     @State private var showMigratePrompt: Bool = false
     @State private var pendingToggleValue: Bool = false
+    @State private var copiedDiagnostics: Bool = false
+    @State private var isExporting: Bool = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -322,6 +333,10 @@ private struct SyncSettingsTab: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+
+                    Divider().padding(.vertical, 4)
+
+                    diagnosticsSection
                 }
                 .padding(20)
             }
@@ -396,6 +411,144 @@ private struct SyncSettingsTab: View {
     private func applyICloudToggle(enabled: Bool, migrateLocal: Bool) {
         syncSettings.iCloudEnabled = enabled
         presetStore.setSyncEnabled(enabled, migrate: migrateLocal)
+    }
+
+    // MARK: - Diagnostics
+
+    private var diagnosticsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Diagnostics & Troubleshooting")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+
+            Text("Export recent audio engine state, device routing history, and system logs to help diagnose playback bugs or device switching issues.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 8) {
+                Button {
+                    exportDiagnostics(copyToClipboard: true)
+                } label: {
+                    Label(
+                        copiedDiagnostics ? "Copied to Clipboard!" : "Copy Diagnostic Log",
+                        systemImage: copiedDiagnostics ? "checkmark" : "doc.on.doc"
+                    )
+                }
+                .disabled(isExporting)
+
+                Button {
+                    exportDiagnostics(copyToClipboard: false)
+                } label: {
+                    Label("Save to File…", systemImage: "square.and.arrow.down")
+                }
+                .disabled(isExporting)
+
+                if isExporting {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+            }
+            .font(.caption)
+            .padding(.top, 2)
+        }
+    }
+
+    private func exportDiagnostics(copyToClipboard: Bool) {
+        isExporting = true
+        Task {
+            let report = generateDiagnosticReport()
+            await MainActor.run {
+                isExporting = false
+                if copyToClipboard {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(report, forType: .string)
+                    copiedDiagnostics = true
+                    Task {
+                        try? await Task.sleep(nanoseconds: 2_500_000_000)
+                        copiedDiagnostics = false
+                    }
+                } else {
+                    let savePanel = NSSavePanel()
+                    savePanel.title = "Save anmolAudio Diagnostic Log"
+                    let formatter = ISO8601DateFormatter()
+                    let dateStr = formatter.string(from: Date()).replacingOccurrences(of: ":", with: "-")
+                    savePanel.nameFieldStringValue = "anmolAudio-diagnostics-\(dateStr).txt"
+                    savePanel.allowedContentTypes = [.plainText]
+                    if savePanel.runModal() == .OK, let url = savePanel.url {
+                        try? report.write(to: url, atomically: true, encoding: .utf8)
+                    }
+                }
+            }
+        }
+    }
+
+    private func generateDiagnosticReport() -> String {
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "Unknown"
+        let buildNumber = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "Unknown"
+        let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        let timestamp = formatter.string(from: Date())
+
+        var report = """
+        ================================================================================
+        anmolAudio Diagnostic Report
+        Generated: \(timestamp)
+        App Version: \(appVersion) (\(buildNumber))
+        macOS: \(osVersion)
+        ================================================================================
+
+        [Engine State]
+        Running: \(engine.isRunning)
+        Playing Audio: \(engine.isPlayingAudio)
+        Status: \(engine.statusMessage)
+        Bypassed: \(engine.isBypassed)
+        Tap Rate: \(engine.activeSampleRate.map { "\(Int($0)) Hz" } ?? "N/A")
+        HAL Rate: \(engine.halSampleRate.map { "\(Int($0)) Hz" } ?? "N/A")
+        Active Preset: \(engine.currentPreset?.name ?? "None")
+
+        [Audio Devices]
+        Selected Output: \(deviceManager.selectedOutput?.name ?? "None") [\(deviceManager.selectedOutput?.uid ?? "None")]
+        Selected Input: \(deviceManager.selectedInput?.name ?? "None") [\(deviceManager.selectedInput?.uid ?? "None")]
+        Lid Closed: \(deviceManager.isLidClosed)
+
+        Visible Outputs (\(deviceManager.outputDevices.count)):
+        """
+
+        for out in deviceManager.outputDevices {
+            report += "\n  - \(out.name) [\(out.uid)] (transport: \(out.transportType))"
+        }
+
+        report += "\n\nVisible Inputs (\(deviceManager.inputDevices.count)):"
+        for inp in deviceManager.inputDevices {
+            report += "\n  - \(inp.name) [\(inp.uid)]"
+        }
+
+        report += "\n\n================================================================================"
+        report += "\nRecent Unified Logs (Last 30 Minutes):\n"
+        report += "================================================================================\n"
+
+        do {
+            let store = try OSLogStore(scope: .currentProcessIdentifier)
+            let position = store.position(date: Date().addingTimeInterval(-1800))
+            let entries = try store.getEntries(at: position)
+            var count = 0
+            for entry in entries {
+                if let logEntry = entry as? OSLogEntryLog, logEntry.subsystem == "app.anmol.anmolAudio" {
+                    let time = formatter.string(from: logEntry.date)
+                    report += "[\(time)] [\(logEntry.category)] \(logEntry.composedMessage)\n"
+                    count += 1
+                }
+            }
+            if count == 0 {
+                report += "(No recent logs found for app.anmol.anmolAudio in the last 30 minutes)\n"
+            }
+        } catch {
+            report += "Failed to read OSLogStore: \(error.localizedDescription)\n"
+        }
+
+        return report
     }
 }
 

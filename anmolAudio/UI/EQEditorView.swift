@@ -905,7 +905,7 @@ struct EQEditorView: View {
     /// Remove the band at the given storage index. Lower bound is 1 band.
     private func removeBand(at storageIndex: Int) {
         guard !editsLocked, draft.bands.count > 1, draft.bands.indices.contains(storageIndex) else { return }
-        withAnimation(.easeInOut(duration: 0.18)) {
+        _ = withAnimation(.easeInOut(duration: 0.18)) {
             draft.bands.remove(at: storageIndex)
         }
         engine.apply(preset: draft)
@@ -1098,7 +1098,7 @@ struct EQEditorView: View {
                     onCommit: { engine.setPreamp($0) }
                 )
             }
-            Slider(
+            SleekSlider(
                 value: Binding(
                     get: { Double(draft.preamp) },
                     set: { newValue in
@@ -1572,9 +1572,10 @@ private struct BandStrip: View, Equatable {
                     step: { _ in 0.1 },
                     disabled: editsLocked
                 )
-                Slider(
+                SleekSlider(
                     value: doubleBinding(\.gain),
                     in: -12...12,
+                    isBipolar: true,
                     onEditingChanged: onSliderEditingChanged
                 )
                 .controlSize(.mini)
@@ -1598,7 +1599,7 @@ private struct BandStrip: View, Equatable {
                         disabled: editsLocked
                     )
                 }
-                Slider(
+                SleekSlider(
                     value: doubleBinding(\.q),
                     in: 0.1...10,
                     onEditingChanged: onSliderEditingChanged

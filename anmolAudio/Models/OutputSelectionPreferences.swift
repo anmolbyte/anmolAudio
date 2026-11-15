@@ -126,6 +126,42 @@ final class OutputSelectionPreferences: ObservableObject {
         }
     }
 
+    /// Headphone crossfeed algorithm.
+    enum CrossfeedType: String, Codable, CaseIterable, Identifiable {
+        case bauer = "bauer"
+        case meier = "meier"
+        case chuMoy = "chuMoy"
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .bauer:  return "Bauer (BS2B)"
+            case .meier:  return "Meier (Corda)"
+            case .chuMoy: return "Chu Moy"
+            }
+        }
+
+        var shortTitle: String {
+            switch self {
+            case .bauer:  return "Bauer"
+            case .meier:  return "Meier"
+            case .chuMoy: return "Chu Moy"
+            }
+        }
+
+        var detail: String {
+            switch self {
+            case .bauer:
+                return "Acoustic spherical head model with ~280 µs interaural time delay. Best for vintage stereo and hard-panned mixes."
+            case .meier:
+                return "Frequency-dependent crossfeed without time delay, featuring complementary treble shelving. Preserves soundstage width and high-frequency sparkle."
+            case .chuMoy:
+                return "Classic analog RC filter emulation with gentle cross-bleed and smooth warmth."
+            }
+        }
+    }
+
     /// Persistent record of every audio device anmolAudio has ever encountered.
     struct KnownDeviceRecord: Codable, Identifiable, Equatable {
         var id: String { uid }
@@ -155,6 +191,7 @@ final class OutputSelectionPreferences: ObservableObject {
         var maxVolumeLimit: Float?
         var isCrossfeedEnabled: Bool?
         var crossfeedStrength: Float?
+        var crossfeedType: CrossfeedType?
         var isClosedLidEQEnabled: Bool?
         var closedLidEQMode: ClosedLidEQMode?
         var closedLidCustomPresetID: UUID?
@@ -422,7 +459,8 @@ final class OutputSelectionPreferences: ObservableObject {
                     enforceVolumeLimit: false,
                     maxVolumeLimit: 1.0,
                     isCrossfeedEnabled: false,
-                    crossfeedStrength: 0.50
+                    crossfeedStrength: 0.50,
+                    crossfeedType: .bauer
                 ))
                 changed = true
             }
@@ -729,6 +767,18 @@ final class OutputSelectionPreferences: ObservableObject {
         var list = knownDevices
         if let idx = list.firstIndex(where: { $0.uid == uid }) {
             list[idx].crossfeedStrength = max(0.0, min(1.0, value))
+            self.knownDevices = list
+        }
+    }
+
+    func crossfeedType(for uid: String) -> CrossfeedType {
+        knownDevices.first(where: { $0.uid == uid })?.crossfeedType ?? .bauer
+    }
+
+    func setCrossfeedType(_ value: CrossfeedType, for uid: String) {
+        var list = knownDevices
+        if let idx = list.firstIndex(where: { $0.uid == uid }) {
+            list[idx].crossfeedType = value
             self.knownDevices = list
         }
     }

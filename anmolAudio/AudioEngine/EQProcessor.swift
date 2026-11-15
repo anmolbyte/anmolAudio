@@ -55,9 +55,22 @@ final class EQProcessor {
     private var isCrossfeed: Bool = false
     private var pendingCrossfeedStrength: Float = 0.50
     private var crossfeedStrength: Float = 0.50
+    private var pendingCrossfeedType: OutputSelectionPreferences.CrossfeedType = .bauer
+    private var crossfeedType: OutputSelectionPreferences.CrossfeedType = .bauer
     private var crossfeedStateL: Float = 0.0
     private var crossfeedStateR: Float = 0.0
-    private var cachedCrossfeedAlpha: Float = 0.0874
+
+    // Pre-calculated coefficients & delays
+    private var cachedCrossfeedAlphaBauer: Float = 0.0874
+    private var cachedCrossfeedAlphaMeier: Float = 0.0815
+    private var cachedCrossfeedAlphaChuMoy: Float = 0.0874
+    private var cachedDelaySamplesBauer: Int = 13
+    private var cachedDelaySamplesChuMoy: Int = 10
+
+    // Pre-allocated circular ring buffers for ITD delay (128 elements, zero audio-thread allocation)
+    private var crossfeedDelayL = [Float](repeating: 0, count: 128)
+    private var crossfeedDelayR = [Float](repeating: 0, count: 128)
+    private var crossfeedDelayIndex: Int = 0
 
     static let identityFlatCoefficients: [Double] = {
         var identity: [Double] = []
@@ -94,8 +107,7 @@ final class EQProcessor {
     /// are pushed atomically; the next audio callback will pick them up.
     func configure(preset: EQPreset, sampleRate: Double, enableEQ: Bool = true, enablePreamp: Bool = true) {
         self.sampleRate = sampleRate
-        let fc: Float = 700.0
-        cachedCrossfeedAlpha = 1.0 - exp(-2.0 * .pi * fc / Float(sampleRate))
+        updateCrossfeedParameters(sampleRate: sampleRate)
         let flat = enableEQ ? Self.flatCoefficients(for: preset, sampleRate: sampleRate) : Self.identityFlatCoefficients
         let safePreamp = enablePreamp ? preset.preamp : 0.0
         publish(coefficients: flat, preampDB: safePreamp)
@@ -153,11 +165,12 @@ final class EQProcessor {
         os_unfair_lock_unlock(&lock)
     }
 
-    /// Sets headphone crossfeed state and strength (0.0 to 1.0).
-    func setCrossfeed(enabled: Bool, strength: Float) {
+    /// Sets headphone crossfeed state, strength (0.0 to 1.0), and algorithm type.
+    func setCrossfeed(enabled: Bool, strength: Float, type: OutputSelectionPreferences.CrossfeedType = .bauer) {
         os_unfair_lock_lock(&lock)
         pendingIsCrossfeed = enabled
         pendingCrossfeedStrength = max(0.0, min(1.0, strength))
+        pendingCrossfeedType = type
         os_unfair_lock_unlock(&lock)
     }
 
@@ -200,6 +213,7 @@ final class EQProcessor {
             balanceR = pendingBalanceR
             isCrossfeed = pendingIsCrossfeed
             crossfeedStrength = pendingCrossfeedStrength
+            crossfeedType = pendingCrossfeedType
             os_unfair_lock_unlock(&lock)
         }
 
@@ -227,24 +241,7 @@ final class EQProcessor {
                         right[i] = tmp
                     }
                 }
-                if isCrossfeed && !isMono && crossfeedStrength > 0.001 {
-                    let alpha = cachedCrossfeedAlpha
-                    let k: Float = crossfeedStrength * 0.35
-                    let directGain: Float = 1.0 - k
-                    var stateL = crossfeedStateL
-                    var stateR = crossfeedStateR
-
-                    for i in 0..<frames {
-                        let inL = left[i]
-                        let inR = right[i]
-                        stateL += alpha * (inL - stateL)
-                        stateR += alpha * (inR - stateR)
-                        left[i] = directGain * inL + k * stateR
-                        right[i] = directGain * inR + k * stateL
-                    }
-                    crossfeedStateL = stateL
-                    crossfeedStateR = stateR
-                }
+                applyCrossfeed(left: left, right: right, frames: frames)
                 if isMono {
                     vDSP_vadd(left, 1, right, 1, left, 1, vDSP_Length(frames))
                     var half: Float = 0.5
@@ -263,8 +260,7 @@ final class EQProcessor {
                 if consecutiveSilentBlocks == silentHangoverBlocks {
                     cascadeL.reset()
                     cascadeR.reset()
-                    crossfeedStateL = 0.0
-                    crossfeedStateR = 0.0
+                    resetCrossfeed()
                 }
             } else {
                 // Steady-state silence: input is 0 and delay lines are 0.
@@ -288,24 +284,7 @@ final class EQProcessor {
                     right[i] = tmp
                 }
             }
-            if isCrossfeed && !isMono && crossfeedStrength > 0.001 {
-                let alpha = cachedCrossfeedAlpha
-                let k: Float = crossfeedStrength * 0.35
-                let directGain: Float = 1.0 - k
-                var stateL = crossfeedStateL
-                var stateR = crossfeedStateR
-
-                for i in 0..<frames {
-                    let inL = left[i]
-                    let inR = right[i]
-                    stateL += alpha * (inL - stateL)
-                    stateR += alpha * (inR - stateR)
-                    left[i] = directGain * inL + k * stateR
-                    right[i] = directGain * inR + k * stateL
-                }
-                crossfeedStateL = stateL
-                crossfeedStateR = stateR
-            }
+            applyCrossfeed(left: left, right: right, frames: frames)
             if isMono {
                 vDSP_vadd(left, 1, right, 1, left, 1, vDSP_Length(frames))
                 var half: Float = 0.5
@@ -333,8 +312,7 @@ final class EQProcessor {
         os_unfair_lock_lock(&lock)
         cascadeL.reset()
         cascadeR.reset()
-        crossfeedStateL = 0.0
-        crossfeedStateR = 0.0
+        resetCrossfeed()
         consecutiveSilentBlocks = 0
         os_unfair_lock_unlock(&lock)
     }
@@ -378,8 +356,7 @@ final class EQProcessor {
         extraGainDBA: Float, extraGainDBB: Float
     ) {
         self.sampleRate = sampleRate
-        let fc: Float = 700.0
-        cachedCrossfeedAlpha = 1.0 - exp(-2.0 * .pi * fc / Float(sampleRate))
+        updateCrossfeedParameters(sampleRate: sampleRate)
         let coeffA = Self.flatCoefficients(for: presetA, sampleRate: sampleRate)
         let coeffB = Self.flatCoefficients(for: presetB, sampleRate: sampleRate)
         let safePreampA = min(0.0, presetA.preamp + extraGainDBA)
@@ -458,5 +435,121 @@ final class EQProcessor {
             flat.append(contentsOf: [c.0, c.1, c.2, c.3, c.4])
         }
         return flat
+    }
+
+    private func resetCrossfeed() {
+        crossfeedStateL = 0.0
+        crossfeedStateR = 0.0
+        for i in 0..<128 {
+            crossfeedDelayL[i] = 0.0
+            crossfeedDelayR[i] = 0.0
+        }
+        crossfeedDelayIndex = 0
+    }
+
+    private func updateCrossfeedParameters(sampleRate: Double) {
+        let sr = Float(max(8000.0, sampleRate))
+        cachedCrossfeedAlphaBauer = 1.0 - exp(-2.0 * .pi * 700.0 / sr)
+        cachedCrossfeedAlphaMeier = 1.0 - exp(-2.0 * .pi * 650.0 / sr)
+        cachedCrossfeedAlphaChuMoy = 1.0 - exp(-2.0 * .pi * 700.0 / sr)
+
+        cachedDelaySamplesBauer = min(120, max(1, Int(round(0.000270 * sr))))
+        cachedDelaySamplesChuMoy = min(120, max(1, Int(round(0.000200 * sr))))
+    }
+
+    private func applyCrossfeed(left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>, frames: Int) {
+        guard isCrossfeed && !isMono && crossfeedStrength > 0.001 else { return }
+
+        switch crossfeedType {
+        case .bauer:
+            let alpha = cachedCrossfeedAlphaBauer
+            let k: Float = crossfeedStrength * 0.35
+            let directGain: Float = 1.0 - (k * 0.5)
+            let delaySamples = cachedDelaySamplesBauer
+            var stateL = crossfeedStateL
+            var stateR = crossfeedStateR
+            var dIdx = crossfeedDelayIndex
+
+            for i in 0..<frames {
+                let inL = left[i]
+                let inR = right[i]
+
+                stateL += alpha * (inL - stateL)
+                stateR += alpha * (inR - stateR)
+
+                crossfeedDelayL[dIdx] = stateL
+                crossfeedDelayR[dIdx] = stateR
+
+                let readIdx = (dIdx - delaySamples) & 127
+                let delayedL = crossfeedDelayL[readIdx]
+                let delayedR = crossfeedDelayR[readIdx]
+
+                left[i] = directGain * inL + k * delayedR
+                right[i] = directGain * inR + k * delayedL
+
+                dIdx = (dIdx + 1) & 127
+            }
+            crossfeedStateL = stateL
+            crossfeedStateR = stateR
+            crossfeedDelayIndex = dIdx
+
+        case .meier:
+            // Jan Meier Corda: frequency-dependent crossfeed without delay,
+            // with complementary shelving to preserve high-frequency air and prevent low-end summing bloat.
+            let alpha = cachedCrossfeedAlphaMeier
+            let k: Float = crossfeedStrength * 0.38
+            let shelfComp: Float = k * 0.40
+            var stateL = crossfeedStateL
+            var stateR = crossfeedStateR
+
+            for i in 0..<frames {
+                let inL = left[i]
+                let inR = right[i]
+
+                stateL += alpha * (inL - stateL)
+                stateR += alpha * (inR - stateR)
+
+                let directL = inL - (shelfComp * stateL)
+                let directR = inR - (shelfComp * stateR)
+
+                left[i] = directL + (k * stateR)
+                right[i] = directR + (k * stateL)
+            }
+            crossfeedStateL = stateL
+            crossfeedStateR = stateR
+
+        case .chuMoy:
+            // Chu Moy / Linkwitz analog RC network emulation
+            let alpha = cachedCrossfeedAlphaChuMoy
+            let k: Float = crossfeedStrength * 0.32
+            let directGain: Float = 1.0 - (k * 0.4)
+            let delaySamples = cachedDelaySamplesChuMoy
+            var stateL = crossfeedStateL
+            var stateR = crossfeedStateR
+            var dIdx = crossfeedDelayIndex
+
+            for i in 0..<frames {
+                let inL = left[i]
+                let inR = right[i]
+
+                stateL += alpha * (inL - stateL)
+                stateR += alpha * (inR - stateR)
+
+                crossfeedDelayL[dIdx] = stateL
+                crossfeedDelayR[dIdx] = stateR
+
+                let readIdx = (dIdx - delaySamples) & 127
+                let delayedL = crossfeedDelayL[readIdx]
+                let delayedR = crossfeedDelayR[readIdx]
+
+                left[i] = directGain * inL + k * delayedR
+                right[i] = directGain * inR + k * delayedL
+
+                dIdx = (dIdx + 1) & 127
+            }
+            crossfeedStateL = stateL
+            crossfeedStateR = stateR
+            crossfeedDelayIndex = dIdx
+        }
     }
 }
