@@ -379,3 +379,62 @@ final class AudioProcessListChangeListener {
         )
     }
 }
+
+// MARK: - Untapped process output watcher
+
+/// Monitors untapped Core Audio process objects for output state changes (`kAudioProcessPropertyIsRunningOutput`).
+/// When an uncaptured app transitions from idle to actively producing sound, notifies immediately so the
+/// engine can capture it without waiting for polling timers or causing un-attenuated volume blasts.
+final class UntappedProcessWatcher {
+    typealias Handler = (AudioObjectID) -> Void
+
+    private let handler: Handler
+    private var address = AudioObjectPropertyAddress(
+        mSelector: kAudioProcessPropertyIsRunningOutput,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    private var registeredBlocks: [AudioObjectID: AudioObjectPropertyListenerBlock] = [:]
+
+    init(handler: @escaping Handler) {
+        self.handler = handler
+    }
+
+    deinit {
+        stopAll()
+    }
+
+    func update(untapped: [AudioObjectID]) {
+        let currentSet = Set(untapped)
+        // Remove listeners for objects that are no longer untapped
+        for (obj, block) in registeredBlocks where !currentSet.contains(obj) {
+            AudioObjectRemovePropertyListenerBlock(obj, &address, DispatchQueue.main, block)
+            registeredBlocks.removeValue(forKey: obj)
+        }
+        // Register listeners for newly discovered untapped objects
+        for obj in untapped where registeredBlocks[obj] == nil {
+            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                guard let self else { return }
+                if AudioProcessInfo.isRunningOutput(obj) {
+                    self.handler(obj)
+                }
+            }
+            let status = AudioObjectAddPropertyListenerBlock(
+                obj,
+                &address,
+                DispatchQueue.main,
+                block
+            )
+            if status == noErr {
+                registeredBlocks[obj] = block
+            }
+        }
+    }
+
+    func stopAll() {
+        for (obj, block) in registeredBlocks {
+            AudioObjectRemovePropertyListenerBlock(obj, &address, DispatchQueue.main, block)
+        }
+        registeredBlocks.removeAll()
+    }
+}

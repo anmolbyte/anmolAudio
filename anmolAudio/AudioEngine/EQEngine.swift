@@ -189,6 +189,7 @@ final class EQEngine: ObservableObject {
     /// user stops and starts the engine by hand (#144). This listener is how
     /// we notice; `refreshTapTargetsIfNeeded` decides whether to act.
     private var processListListener: AudioProcessListChangeListener?
+    private var untappedProcessWatcher: UntappedProcessWatcher?
     private var pendingTapTargetCheck: DispatchWorkItem?
     /// Earliest time an automatic tap rebuild may run. Keeps a burst of
     /// process-list churn (a browser spinning up media processes) from
@@ -720,6 +721,16 @@ final class EQEngine: ObservableObject {
                 self?.handleProcessListChange()
             }
         }
+        untappedProcessWatcher = UntappedProcessWatcher { [weak self] obj in
+            Task { @MainActor in
+                guard let self, self.isRunning else { return }
+                log.info("Untapped process \(obj) started audio output; immediate fast-path tap refresh")
+                self.pendingTapTargetCheck?.cancel()
+                self.pendingTapTargetCheck = nil
+                self.refreshTapTargetsIfNeeded(immediate: true)
+            }
+        }
+        untappedProcessWatcher?.update(untapped: untappedProcessObjects())
     }
 
     // MARK: - Following apps that launch mid-session
@@ -727,7 +738,7 @@ final class EQEngine: ObservableObject {
     /// Debounce on process-list notifications for silent background processes:
     /// an app registers several process objects in quick succession as it warms up,
     /// and we want to look once they've settled.
-    private static let tapTargetCheckDebounce: TimeInterval = 0.5
+    private static let tapTargetCheckDebounce: TimeInterval = 0.3
     /// Floor on the spacing between two automatic tap rebuilds.
     private static let tapRefreshMinInterval: TimeInterval = 3.0
 
@@ -737,6 +748,7 @@ final class EQEngine: ObservableObject {
     private func handleProcessListChange() {
         guard isRunning, Self.followNewAudioAppsEnabled else { return }
         let untapped = untappedProcessObjects()
+        untappedProcessWatcher?.update(untapped: untapped)
         guard !untapped.isEmpty else { return }
 
         let audible = untapped.contains { AudioProcessInfo.isRunningOutput($0) }
@@ -784,19 +796,26 @@ final class EQEngine: ObservableObject {
             guard Date() >= tapRefreshCooldownUntil else { return }
         }
         let untapped = untappedProcessObjects()
+        untappedProcessWatcher?.update(untapped: untapped)
         guard !untapped.isEmpty else { return }
+
         let audible = untapped.contains { AudioProcessInfo.isRunningOutput($0) }
         let isPreview = untapped.contains { obj in
             guard let bid = AudioProcessInfo.bundleID(for: obj)?.lowercased() else { return false }
             return bid.contains("quicklook") || bid.contains("preview")
         }
-        // Safety guard: only refresh if the new processes are audible or are preview services
-        guard audible || isPreview else { return }
-        // CRITICAL AUDIO SAFETY: NEVER restart the audio engine while the user is actively listening to audio!
-        guard !isPlayingAudio && outputIsSilent else { return }
+
+        // If we are currently outputting audio, ONLY rebuild if the new process is actively
+        // producing sound (to stop an un-attenuated volume blast). Never interrupt active listening for silent apps.
+        // BUT if output is silent and idle, ALWAYS rebuild so newly opened apps (Spotify, etc.) are pre-tapped
+        // BEFORE the user presses Play!
+        if isPlayingAudio || !outputIsSilent {
+            guard audible else { return }
+        }
+
         let shouldBeImmediate = immediate || audible || isPreview
         tapRefreshCooldownUntil = Date().addingTimeInterval(shouldBeImmediate ? 1.0 : Self.tapRefreshMinInterval)
-        log.info("Tap is missing \(untapped.count) process(es) (audible=\(audible), preview=\(isPreview)); rebuilding while silent and idle (immediate=\(shouldBeImmediate))")
+        log.info("Tap is missing \(untapped.count) process(es) (audible=\(audible), preview=\(isPreview)); rebuilding (immediate=\(shouldBeImmediate))")
         // force: the cooldown exists to damp restart loops from system events;
         // this path is already rate-limited by `tapRefreshCooldownUntil`, and
         // every rebuild strictly grows the target set, so it converges.
@@ -1044,6 +1063,8 @@ final class EQEngine: ObservableObject {
         inputRateListener = nil
         outputRateListener = nil
         processListListener = nil
+        untappedProcessWatcher?.stopAll()
+        untappedProcessWatcher = nil
     }
 
     private func scheduleRestart(reason: String, force: Bool = false, immediate: Bool = false) {
