@@ -92,7 +92,7 @@ private struct GeneralSettingsTab: View {
     @ObservedObject var deviceManager: DeviceManager
     @ObservedObject var engine: EQEngine
 
-    @State private var launchAtLogin: Bool = SMAppService.mainApp.status == .enabled
+    @State private var launchAtLogin: Bool = false
 
     @AppStorage("startEngineOnLaunch") private var startEngineOnLaunch: Bool = true
     @AppStorage("disableTransparency") private var disableTransparency: Bool = false
@@ -240,9 +240,12 @@ private struct GeneralSettingsTab: View {
 
             footer
         }
-        .onAppear {
-            // Re-sync in case the user toggled the login item from System Settings.
-            launchAtLogin = SMAppService.mainApp.status == .enabled
+        .task {
+            // Re-sync asynchronously in case the user toggled the login item from System Settings.
+            let status = await Task.detached(priority: .userInitiated) {
+                SMAppService.mainApp.status == .enabled
+            }.value
+            launchAtLogin = status
         }
     }
 
@@ -289,7 +292,7 @@ private struct SyncSettingsTab: View {
     @ObservedObject var deviceManager: DeviceManager
     @ObservedObject var engine: EQEngine
 
-    @State private var iCloudAvailable: Bool = PresetStore.iCloudIsAvailable()
+    @State private var iCloudAvailable: Bool = false
     @State private var showMigratePrompt: Bool = false
     @State private var pendingToggleValue: Bool = false
     @State private var copiedDiagnostics: Bool = false
@@ -360,6 +363,12 @@ private struct SyncSettingsTab: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Presets will sync between your Macs signed in with the same Apple Account. Pick whether to copy your current local presets to iCloud Drive or start fresh with what's in iCloud.")
+        }
+        .task {
+            let available = await Task.detached(priority: .userInitiated) {
+                PresetStore.iCloudIsAvailable()
+            }.value
+            iCloudAvailable = available
         }
     }
 

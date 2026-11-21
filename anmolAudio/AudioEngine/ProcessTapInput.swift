@@ -37,6 +37,10 @@ final class ProcessTapInput {
     /// the tap was created and rebuild for them.
     private(set) var tappedProcessObjects: Set<AudioObjectID> = []
 
+    /// Mapping of process object ID to PID at tap creation time.
+    /// Used by `EQEngine` to detect recycled Core Audio object IDs.
+    private(set) var tappedProcessPIDMap: [AudioObjectID: pid_t] = [:]
+
     /// True when Tap 0 is a global exclusion tap (capturing all newly spawned apps automatically).
     private(set) var isGlobalTap: Bool = false
 
@@ -114,7 +118,7 @@ final class ProcessTapInput {
         outputDeviceID: AudioDeviceID? = nil,
         excludedBundleIDs: Set<String> = [],
         appVolumes: [String: AppVolume] = [:]
-    ) throws -> (deviceID: AudioDeviceID, sampleRate: Double) {
+    ) throws -> (deviceID: AudioDeviceID, sampleRate: Double, anchoredDeviceID: AudioDeviceID, anchoredDeviceUID: String) {
         // Remember previous taps and aggregate so we can destroy them AFTER
         // the new taps are created and active. Overlapping taps ensure Core Audio
         // never un-mutes the apps to the DAC, preventing un-attenuated volume blasts.
@@ -132,6 +136,7 @@ final class ProcessTapInput {
         var excludedCount = 0
         let validProcesses = allProcesses.filter { obj in
             if obj == ownProcessObject { return false }
+            guard AudioProcessInfo.isValidProcessObject(obj) else { return false }
             if !excludedBundleIDs.isEmpty,
                let bundleID = AudioProcessInfo.bundleID(for: obj),
                excludedBundleIDs.contains(bundleID) {
@@ -153,15 +158,18 @@ final class ProcessTapInput {
         var allProcessesByBundleID: [String: [AudioObjectID]] = [:]
         var appProcessesByBundleID: [String: [AudioObjectID]] = [:]
         var systemProcesses: [AudioObjectID] = []
+        var validPIDs: [AudioObjectID: pid_t] = [:]
 
         for obj in validProcesses {
+            guard AudioProcessInfo.isValidProcessObject(obj),
+                  let processPid = AudioProcessInfo.pid(for: obj),
+                  processPid > 0 else {
+                continue
+            }
+            validPIDs[obj] = processPid
             let rawBid = AudioProcessInfo.bundleID(for: obj)
             if let bid = rawBid, !bid.isEmpty {
                 allProcessesByBundleID[bid, default: []].append(obj)
-            }
-            guard let processPid = AudioProcessInfo.pid(for: obj) else {
-                systemProcesses.append(obj)
-                continue
             }
             let ownerPid = AudioProcessInfo.responsiblePID(for: processPid)
             let isRegularApp = (NSRunningApplication(processIdentifier: ownerPid)?.activationPolicy == .regular)
@@ -200,33 +208,31 @@ final class ProcessTapInput {
         var initialTargetGains: [Float] = []
         var initialIsMuted: [Bool] = []
         var initialIsNeutral: [Bool] = []
+        var allLiveTappedObjects: [AudioObjectID] = []
 
         // Tap 0: System Tap (all system services, helpers, daemons, and fallback apps)
         if !systemProcesses.isEmpty {
             let tapUUID = UUID()
-            let desc = CATapDescription(stereoMixdownOfProcesses: systemProcesses)
-            desc.uuid = tapUUID
-            desc.name = "anmolAudio System Tap (Main)"
-            desc.muteBehavior = .mutedWhenTapped
-            desc.isPrivate = true
-            desc.isExclusive = false
-            desc.isMixdown = true
-            desc.isMono = false
-
-            var newTapID: AudioObjectID = 0
-            let tapStatus = AudioHardwareCreateProcessTap(desc, &newTapID)
-            if tapStatus != noErr {
-                throw CoreAudioError.osStatus(tapStatus, "AudioHardwareCreateProcessTap (main)")
+            do {
+                let (newTapID, liveSysProcs) = try createMixdownTap(
+                    processes: systemProcesses,
+                    uuid: tapUUID,
+                    name: "anmolAudio System Tap (Main)",
+                    label: "main system tap"
+                )
+                newTapIDs.append(newTapID)
+                tapListEntries.append([
+                    kAudioSubTapDriftCompensationKey as String: true,
+                    kAudioSubTapUIDKey as String: tapUUID.uuidString
+                ])
+                newSlotBundleIDs.append(nil)
+                initialTargetGains.append(1.0)
+                initialIsMuted.append(false)
+                initialIsNeutral.append(true)
+                allLiveTappedObjects.append(contentsOf: liveSysProcs)
+            } catch {
+                log.warning("Main system tap creation failed (\(error)); continuing with dedicated app taps")
             }
-            newTapIDs.append(newTapID)
-            tapListEntries.append([
-                kAudioSubTapDriftCompensationKey as String: true,
-                kAudioSubTapUIDKey as String: tapUUID.uuidString
-            ])
-            newSlotBundleIDs.append(nil)
-            initialTargetGains.append(1.0)
-            initialIsMuted.append(false)
-            initialIsNeutral.append(true)
         }
 
         // Dedicated taps for user audio applications
@@ -234,31 +240,28 @@ final class ProcessTapInput {
             guard let procs = appProcessesByBundleID[bid], !procs.isEmpty else { continue }
             let vol = appVolumes[bid] ?? AppVolume()
             let tapUUID = UUID()
-            let desc = CATapDescription(stereoMixdownOfProcesses: procs)
-            desc.uuid = tapUUID
-            desc.name = "anmolAudio Tap (\(bid))"
-            desc.muteBehavior = .mutedWhenTapped
-            desc.isPrivate = true
-            desc.isExclusive = false
-            desc.isMixdown = true
-            desc.isMono = false
-
-            var newTapID: AudioObjectID = 0
-            let tapStatus = AudioHardwareCreateProcessTap(desc, &newTapID)
-            if tapStatus != noErr {
-                log.warning("AudioHardwareCreateProcessTap failed for \(bid) (status: \(tapStatus)); skipping process.")
+            do {
+                let (newTapID, liveAppProcs) = try createMixdownTap(
+                    processes: procs,
+                    uuid: tapUUID,
+                    name: "anmolAudio Tap (\(bid))",
+                    label: bid
+                )
+                newTapIDs.append(newTapID)
+                tapListEntries.append([
+                    kAudioSubTapDriftCompensationKey as String: true,
+                    kAudioSubTapUIDKey as String: tapUUID.uuidString
+                ])
+                newSlotBundleIDs.append(bid)
+                let gain = vol.isMuted ? 0.0 : VolumeTaper.gain(position: vol.volume)
+                initialTargetGains.append(gain)
+                initialIsMuted.append(vol.isMuted)
+                initialIsNeutral.append(vol.isNeutral)
+                allLiveTappedObjects.append(contentsOf: liveAppProcs)
+            } catch {
+                log.warning("AudioHardwareCreateProcessTap failed for \(bid) (\(String(describing: error))); skipping process.")
                 continue
             }
-            newTapIDs.append(newTapID)
-            tapListEntries.append([
-                kAudioSubTapDriftCompensationKey as String: true,
-                kAudioSubTapUIDKey as String: tapUUID.uuidString
-            ])
-            newSlotBundleIDs.append(bid)
-            let gain = vol.isMuted ? 0.0 : VolumeTaper.gain(position: vol.volume)
-            initialTargetGains.append(gain)
-            initialIsMuted.append(vol.isMuted)
-            initialIsNeutral.append(vol.isNeutral)
         }
 
         guard !newTapIDs.isEmpty else {
@@ -305,6 +308,8 @@ final class ProcessTapInput {
         ]
 
         var newAggregateID: AudioDeviceID = 0
+        var actualSubDeviceID = mainSubDeviceID
+        var actualSubDeviceUID = mainSubDeviceUID
         var aggStatus = AudioHardwareCreateAggregateDevice(aggregateDescription as CFDictionary, &newAggregateID)
         if aggStatus != noErr, let fallback = try? Self.systemDefaultOutput(), fallback.uid != mainSubDeviceUID {
             log.warning("AudioHardwareCreateAggregateDevice failed with target UID \(mainSubDeviceUID) (status \(aggStatus)); retrying with system default \(fallback.uid)")
@@ -314,7 +319,21 @@ final class ProcessTapInput {
             ]
             aggStatus = AudioHardwareCreateAggregateDevice(aggregateDescription as CFDictionary, &newAggregateID)
             if aggStatus == noErr {
-                mainSubDeviceID = fallback.id
+                actualSubDeviceID = fallback.id
+                actualSubDeviceUID = fallback.uid
+            }
+        }
+
+        if aggStatus != noErr, let builtIn = Self.builtInOutput(), builtIn.uid != actualSubDeviceUID {
+            log.warning("AudioHardwareCreateAggregateDevice failed (status \(aggStatus)); retrying with built-in speaker device \(builtIn.uid)")
+            aggregateDescription[kAudioAggregateDeviceMainSubDeviceKey as String] = builtIn.uid
+            aggregateDescription[kAudioAggregateDeviceSubDeviceListKey as String] = [
+                [kAudioSubDeviceUIDKey as String: builtIn.uid]
+            ]
+            aggStatus = AudioHardwareCreateAggregateDevice(aggregateDescription as CFDictionary, &newAggregateID)
+            if aggStatus == noErr {
+                actualSubDeviceID = builtIn.id
+                actualSubDeviceUID = builtIn.uid
             }
         }
 
@@ -348,8 +367,15 @@ final class ProcessTapInput {
 
         self.tapIDs = newTapIDs
         self.deviceID = newAggregateID
-        self.tappedProcessObjects = Set(validProcesses)
-        self.tapBufferStartIndex = Self.inputBufferCount(of: mainSubDeviceID)
+        self.tappedProcessObjects = Set(allLiveTappedObjects)
+        var pidMap: [AudioObjectID: pid_t] = [:]
+        for obj in allLiveTappedObjects {
+            if let pid = validPIDs[obj] ?? AudioProcessInfo.pid(for: obj), pid > 0 {
+                pidMap[obj] = pid
+            }
+        }
+        self.tappedProcessPIDMap = pidMap
+        self.tapBufferStartIndex = Self.inputBufferCount(of: actualSubDeviceID)
         self.processesByBundleID = allProcessesByBundleID
 
         // Seamless handoff: teardown previous taps & aggregate now that the new taps are active.
@@ -366,8 +392,8 @@ final class ProcessTapInput {
             }
         }
 
-        log.info("Process tap aggregate ready: \(newTapIDs.count) tap(s), aggregateID=\(newAggregateID), rate=\(sampleRate)")
-        return (newAggregateID, sampleRate)
+        log.info("Process tap aggregate ready: \(newTapIDs.count) tap(s), aggregateID=\(newAggregateID), rate=\(sampleRate), anchoredTo=\(actualSubDeviceUID) (id=\(actualSubDeviceID))")
+        return (newAggregateID, sampleRate, actualSubDeviceID, actualSubDeviceUID)
     }
 
     /// Dynamically update the live gain for a currently tapped application without restarting the engine.
@@ -465,6 +491,7 @@ final class ProcessTapInput {
 
     private func teardownTapAndAggregate() throws {
         tappedProcessObjects = []
+        tappedProcessPIDMap = [:]
         isGlobalTap = false
         tapBufferStartIndex = 0
         slotCount = 0
@@ -604,6 +631,81 @@ final class ProcessTapInput {
         handler(l, r, frames)
     }
 
+    // MARK: - Tap Creation Helper
+
+    private func createMixdownTap(
+        processes: [AudioObjectID],
+        uuid: UUID,
+        name: String,
+        label: String
+    ) throws -> (tapID: AudioObjectID, liveProcesses: [AudioObjectID]) {
+        var currentProcesses = processes.filter { AudioProcessInfo.isValidProcessObject($0) }
+        guard !currentProcesses.isEmpty else {
+            throw CoreAudioError.noProcessesToTap
+        }
+
+        var attempts = 0
+        let maxAttempts = 3
+        while attempts < maxAttempts {
+            attempts += 1
+            let desc = CATapDescription(stereoMixdownOfProcesses: currentProcesses)
+            desc.uuid = uuid
+            desc.name = name
+            desc.muteBehavior = .mutedWhenTapped
+            desc.isPrivate = true
+            desc.isExclusive = false
+            desc.isMixdown = true
+            desc.isMono = false
+
+            var newTapID: AudioObjectID = 0
+            let tapStatus = AudioHardwareCreateProcessTap(desc, &newTapID)
+            if tapStatus == noErr {
+                return (newTapID, currentProcesses)
+            }
+
+            if tapStatus == kAudioHardwareBadObjectError || tapStatus == 560947818 {
+                log.warning("\(label): AudioHardwareCreateProcessTap failed with kAudioHardwareBadObjectError (attempt \(attempts)/\(maxAttempts)); isolating dead process objects and retrying...")
+                let freshAll = Set((try? AudioProcessInfo.allProcessObjects()) ?? [])
+                var candidates = currentProcesses.filter { freshAll.contains($0) && AudioProcessInfo.isValidProcessObject($0) }
+
+                // If multiple candidates remain, test individual process objects via lightweight probe taps
+                // to isolate the exact dead/invalid object(s) rejected by Core Audio.
+                if candidates.count > 1 {
+                    var surviving: [AudioObjectID] = []
+                    for obj in candidates {
+                        let testDesc = CATapDescription(stereoMixdownOfProcesses: [obj])
+                        testDesc.uuid = UUID()
+                        testDesc.name = "anmolAudio Probe Tap"
+                        testDesc.muteBehavior = .unmuted
+                        testDesc.isPrivate = true
+                        testDesc.isMixdown = true
+                        var testTapID: AudioObjectID = 0
+                        let probeStatus = AudioHardwareCreateProcessTap(testDesc, &testTapID)
+                        if probeStatus == noErr {
+                            AudioHardwareDestroyProcessTap(testTapID)
+                            surviving.append(obj)
+                        } else {
+                            log.warning("\(label): isolated dead process object \(obj) (probe status=\(probeStatus)); pruning")
+                        }
+                    }
+                    candidates = surviving
+                }
+
+                currentProcesses = candidates
+                if currentProcesses.isEmpty {
+                    throw CoreAudioError.noProcessesToTap
+                }
+                // Settling delay for coreaudiod to finish reaping dead objects
+                usleep(15_000)
+                continue
+            }
+
+            throw CoreAudioError.osStatus(tapStatus, "AudioHardwareCreateProcessTap (\(label))")
+        }
+
+        throw CoreAudioError.osStatus(kAudioHardwareBadObjectError, "AudioHardwareCreateProcessTap (\(label)) retries exhausted")
+    }
+
     // MARK: - Core Audio object helpers
 
     /// How many *input* buffers a device contributes when used as an aggregate
@@ -654,5 +756,13 @@ final class ProcessTapInput {
             throw CoreAudioError.osStatus(-1, "default output UID nil")
         }
         return (deviceID, cf as String)
+    }
+
+    private static func builtInOutput() -> (id: AudioDeviceID, uid: String)? {
+        let all = CoreAudioDevices.all()
+        if let dev = all.first(where: { $0.hasOutput && ($0.transportType == .builtIn || $0.uid == "BuiltInSpeakerDevice") }) {
+            return (dev.id, dev.uid)
+        }
+        return nil
     }
 }

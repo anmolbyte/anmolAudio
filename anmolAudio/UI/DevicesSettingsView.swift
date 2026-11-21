@@ -23,7 +23,16 @@ struct DevicesSettingsView: View {
         anmolAudio.visiblePresets(catalog: presetCatalog, store: presetStore)
     }
 
+    private var sortedPresetItemsList: [FixedWidthPopUp.Item] {
+        anmolAudio.sortedPresetItems(
+            presets: visiblePresetsList,
+            catalog: presetCatalog,
+            store: presetStore
+        )
+    }
+
     var body: some View {
+        let presetItems = sortedPresetItemsList
         VStack(spacing: 0) {
             ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 18) {
@@ -88,12 +97,12 @@ struct DevicesSettingsView: View {
                                 ForEach(outputPreferences.knownDevices) { record in
                                     let isExpanded = (expandedDeviceUID == record.uid)
                                     VStack(spacing: 0) {
-                                        deviceRow(for: record, isExpanded: isExpanded)
+                                        deviceRow(for: record, isExpanded: isExpanded, presetItems: presetItems)
 
                                         if isExpanded {
                                             Divider()
 
-                                            deviceConfigDrawer(for: record)
+                                            deviceConfigDrawer(for: record, presetItems: presetItems)
                                         }
                                     }
                                     .background(Color(nsColor: .controlBackgroundColor))
@@ -198,7 +207,7 @@ struct DevicesSettingsView: View {
     }
 
     @ViewBuilder
-    private func deviceRow(for record: OutputSelectionPreferences.KnownDeviceRecord, isExpanded: Bool) -> some View {
+    private func deviceRow(for record: OutputSelectionPreferences.KnownDeviceRecord, isExpanded: Bool, presetItems: [FixedWidthPopUp.Item]) -> some View {
         let isConnected = deviceManager.outputDevices.contains(where: { $0.uid == record.uid })
         let isCurrentlySelected = deviceManager.selectedOutput?.uid == record.uid
         let effectivePolicy = outputPreferences.policy(for: record.uid) ?? record.policy
@@ -316,11 +325,7 @@ struct DevicesSettingsView: View {
                         }
                     }
                 ),
-                items: anmolAudio.sortedPresetItems(
-                    presets: visiblePresetsList,
-                    catalog: presetCatalog,
-                    store: presetStore
-                ),
+                items: presetItems,
                 actions: [
                     .init(id: "new", title: "Add preset\u{2026}")
                 ],
@@ -388,7 +393,7 @@ struct DevicesSettingsView: View {
     }
 
     @ViewBuilder
-    private func deviceConfigDrawer(for record: OutputSelectionPreferences.KnownDeviceRecord) -> some View {
+    private func deviceConfigDrawer(for record: OutputSelectionPreferences.KnownDeviceRecord, presetItems: [FixedWidthPopUp.Item]) -> some View {
         let isCurrentlySelected = deviceManager.selectedOutput?.uid == record.uid
 
         VStack(spacing: 12) {
@@ -797,11 +802,7 @@ struct DevicesSettingsView: View {
                                                         }
                                                     }
                                                 ),
-                                                items: anmolAudio.sortedPresetItems(
-                                                    presets: visiblePresetsList,
-                                                    catalog: presetCatalog,
-                                                    store: presetStore
-                                                ),
+                                                items: presetItems,
                                                 actions: [
                                                     .init(id: "new", title: "Add preset\u{2026}")
                                                 ],

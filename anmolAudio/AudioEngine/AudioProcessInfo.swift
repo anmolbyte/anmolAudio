@@ -115,6 +115,7 @@ enum AudioProcessInfo {
 
     /// Reads `kAudioProcessPropertyPID` from a Core Audio process object.
     static func pid(for processObject: AudioObjectID) -> pid_t? {
+        guard processObject != 0 else { return nil }
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioProcessPropertyPID,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -124,6 +125,16 @@ enum AudioProcessInfo {
         var size = UInt32(MemoryLayout<pid_t>.size)
         let status = AudioObjectGetPropertyData(processObject, &addr, 0, nil, &size, &pid)
         return status == noErr ? pid : nil
+    }
+
+    /// Validates whether a Core Audio process object is currently alive and valid in coreaudiod and the OS.
+    static func isValidProcessObject(_ processObject: AudioObjectID) -> Bool {
+        guard processObject != 0 else { return false }
+        guard let p = pid(for: processObject), p > 0 else { return false }
+        if kill(p, 0) != 0 && errno == ESRCH {
+            return false
+        }
+        return true
     }
 
     // MARK: - Process object enumeration
@@ -310,6 +321,11 @@ enum AudioProcessInfo {
     // MARK: - In-memory Icon Cache
     private static let iconCache = NSCache<NSString, NSImage>()
 
+    /// Fast in-memory cache check that never touches disk or LaunchServices.
+    static func cachedIcon(forBundleID bundleID: String) -> NSImage? {
+        iconCache.object(forKey: bundleID as NSString)
+    }
+
     /// Resolves a Finder icon for a bundle ID with in-memory caching.
     static func icon(forBundleID bundleID: String) -> NSImage? {
         let key = bundleID as NSString
@@ -335,6 +351,16 @@ enum AudioProcessInfo {
             iconCache.setObject(resolved, forKey: key)
         }
         return resolved
+    }
+
+    /// Asynchronous non-blocking icon lookup.
+    static func iconAsync(forBundleID bundleID: String) async -> NSImage? {
+        if let cached = cachedIcon(forBundleID: bundleID) {
+            return cached
+        }
+        return await Task.detached(priority: .userInitiated) {
+            icon(forBundleID: bundleID)
+        }.value
     }
 }
 
@@ -388,13 +414,18 @@ final class AudioProcessListChangeListener {
 final class UntappedProcessWatcher {
     typealias Handler = (AudioObjectID) -> Void
 
+    private struct ListenerEntry {
+        let pid: pid_t
+        let block: AudioObjectPropertyListenerBlock
+    }
+
     private let handler: Handler
     private var address = AudioObjectPropertyAddress(
         mSelector: kAudioProcessPropertyIsRunningOutput,
         mScope: kAudioObjectPropertyScopeGlobal,
         mElement: kAudioObjectPropertyElementMain
     )
-    private var registeredBlocks: [AudioObjectID: AudioObjectPropertyListenerBlock] = [:]
+    private var registeredBlocks: [AudioObjectID: ListenerEntry] = [:]
 
     init(handler: @escaping Handler) {
         self.handler = handler
@@ -407,12 +438,27 @@ final class UntappedProcessWatcher {
     func update(untapped: [AudioObjectID]) {
         let currentSet = Set(untapped)
         // Remove listeners for objects that are no longer untapped
-        for (obj, block) in registeredBlocks where !currentSet.contains(obj) {
-            AudioObjectRemovePropertyListenerBlock(obj, &address, DispatchQueue.main, block)
+        for (obj, entry) in registeredBlocks where !currentSet.contains(obj) {
+            removeListener(for: obj, block: entry.block)
             registeredBlocks.removeValue(forKey: obj)
         }
-        // Register listeners for newly discovered untapped objects
-        for obj in untapped where registeredBlocks[obj] == nil {
+        // Register or refresh listeners for untapped objects
+        for obj in untapped {
+            guard AudioProcessInfo.isValidProcessObject(obj),
+                  let currentPID = AudioProcessInfo.pid(for: obj),
+                  currentPID > 0 else {
+                continue
+            }
+            if let existing = registeredBlocks[obj] {
+                if existing.pid == currentPID {
+                    // Already watching this process object for this PID
+                    continue
+                }
+                // PID changed: AudioObjectID was recycled! Remove stale listener.
+                removeListener(for: obj, block: existing.block)
+                registeredBlocks.removeValue(forKey: obj)
+            }
+
             let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
                 guard let self else { return }
                 if AudioProcessInfo.isRunningOutput(obj) {
@@ -426,15 +472,27 @@ final class UntappedProcessWatcher {
                 block
             )
             if status == noErr {
-                registeredBlocks[obj] = block
+                registeredBlocks[obj] = ListenerEntry(pid: currentPID, block: block)
             }
         }
     }
 
     func stopAll() {
-        for (obj, block) in registeredBlocks {
-            AudioObjectRemovePropertyListenerBlock(obj, &address, DispatchQueue.main, block)
+        for (obj, entry) in registeredBlocks {
+            removeListener(for: obj, block: entry.block)
         }
         registeredBlocks.removeAll()
+    }
+
+    private func removeListener(for obj: AudioObjectID, block: @escaping AudioObjectPropertyListenerBlock) {
+        // Only call remove if the object is still valid according to Core Audio.
+        // If the process already exited and coreaudiod destroyed the object,
+        // calling remove will trigger kAudioHardwareBadObjectError (!obj).
+        if AudioProcessInfo.isValidProcessObject(obj) {
+            let status = AudioObjectRemovePropertyListenerBlock(obj, &address, DispatchQueue.main, block)
+            if status != noErr && status != kAudioHardwareBadObjectError && status != 560947818 {
+                log.debug("AudioObjectRemovePropertyListenerBlock(\(obj)) status: \(status)")
+            }
+        }
     }
 }

@@ -150,11 +150,11 @@ struct UnifiedAppsView: View {
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.secondary)
                                 .frame(width: 155, alignment: .leading)
-                            Text("Bypass EQ")
+                            Text("Bypass Pipeline")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.secondary)
-                                .frame(width: 60, alignment: .center)
-                                .help("This app's audio completely bypasses EQ and plays directly to macOS")
+                                .frame(width: 96, alignment: .center)
+                                .help("This app's audio completely bypasses anmolAudio's pipeline and plays directly to macOS")
                             Text("Call Policy")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.secondary)
@@ -200,12 +200,11 @@ struct UnifiedAppsView: View {
             footer
         }
         .task {
-            refreshRunningApps()
             rebuildRows()
+            refreshRunningApps()
             processListListener = AudioProcessListChangeListener { [self] in
                 Task { @MainActor in
                     self.refreshRunningApps()
-                    self.rebuildRows()
                 }
             }
         }
@@ -218,11 +217,9 @@ struct UnifiedAppsView: View {
                 tracker.recordAppOpened(bundleID: bid)
             }
             refreshRunningApps()
-            rebuildRows()
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in
             refreshRunningApps()
-            rebuildRows()
         }
     }
 
@@ -285,7 +282,13 @@ struct UnifiedAppsView: View {
     }
 
     private func refreshRunningApps() {
-        runningApps = AudioProcessInfo.runningAudioApps()
+        Task.detached(priority: .userInitiated) {
+            let apps = AudioProcessInfo.runningAudioApps()
+            await MainActor.run {
+                self.runningApps = apps
+                self.rebuildRows()
+            }
+        }
     }
 
     private func addAppViaFilePicker() {
@@ -328,9 +331,7 @@ private struct AppRowView: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(nsImage: AudioProcessInfo.icon(forBundleID: row.bundleID) ?? NSImage())
-                .resizable()
-                .frame(width: 24, height: 24)
+            AppIconView(bundleID: row.bundleID, size: 24)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(row.displayName)
@@ -370,7 +371,7 @@ private struct AppRowView: View {
                 .help(isMuted ? "Unmute app" : "Mute app")
 
                 if isBypassed {
-                    Text("EQ Bypassed")
+                    Text("Pipeline Bypassed")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .center)
@@ -400,7 +401,7 @@ private struct AppRowView: View {
             ))
             .labelsHidden()
             .toggleStyle(.checkbox)
-            .frame(width: 60, alignment: .center)
+            .frame(width: 96, alignment: .center)
 
             Menu {
                 ForEach(AppCallPolicy.allCases) { policy in

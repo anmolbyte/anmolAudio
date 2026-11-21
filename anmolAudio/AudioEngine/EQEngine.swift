@@ -20,8 +20,15 @@ final class EQEngine: ObservableObject {
     @Published private(set) var isPlayingAudio: Bool = false
     @Published private(set) var statusMessage: String = "Idle"
     @Published private(set) var currentPreset: EQPreset?
+
+    /// True ONLY when the user explicitly turned off the engine (via power button or hotkey).
+    /// False on cold launch, sleep, or transient errors.
+    @Published var isUserStopped: Bool = false
+    private var wasRunningBeforeSleep: Bool = false
     /// Retains the last valid preset configuration so restarts never lose the user's preamp or EQ.
     private var lastConfiguredPreset: EQPreset?
+    /// Retains the last targeted output device so wake/retry/autostart can restore it even if activeOutput is temporarily nil.
+    private var lastTargetOutput: AudioDevice?
     /// True while the EQ is running the A/B comparison slot mode (two presets
     /// pre-loaded, toggling between them). Editor sliders watch this to gate
     /// per-band edits — those calls no-op against the processor while slot
@@ -230,6 +237,14 @@ final class EQEngine: ObservableObject {
     /// cancel it instead of unmuting a now-dead or rebuilt chain.
     private var pendingStartFadeInWork: DispatchWorkItem?
 
+    /// Queued completions for in-flight stop() calls (e.g. app termination).
+    /// Drained whenever teardown finishes synchronously or after fade.
+    private var pendingStopCompletions: [() -> Void] = []
+    /// In-flight retry scheduled after a transient setup failure during an auto-rebuild.
+    private var pendingAutoRetryWork: DispatchWorkItem?
+    private var autoRetryAttempt: Int = 0
+    private static let maxAutoRetries: Int = 4
+
     /// User-defaults key for the "fade-mute on output device rate change"
     /// toggle (exposed in Settings → General). Defaults to `true` — the
     /// fade masks an audible artifact from the HAL Output AU's internal
@@ -253,12 +268,30 @@ final class EQEngine: ObservableObject {
         // throwaway is deallocated. Doing it from EQEngine's own init guarantees
         // `self` is the instance being constructed.
         wireUpBypassHotkey()
+        ensureProcessListListener()
+    }
+
+    private func ensureProcessListListener() {
+        guard processListListener == nil else { return }
+        processListListener = AudioProcessListChangeListener { [weak self] in
+            Task { @MainActor in
+                self?.handleProcessListChange()
+            }
+        }
     }
 
     // MARK: - Lifecycle
 
+    func startUserInitiated(output: AudioDevice) {
+        isUserStopped = false
+        cancelPendingAutoRetry()
+        start(output: output)
+    }
+
     func start(output: AudioDevice) {
         log.info("start output=\(output.name)/\(output.uid) prev=\(self.activeOutput?.uid ?? "nil") running=\(self.isRunning)")
+        isUserStopped = false
+        cancelPendingAutoRetry()
 
         // Fast no-op: if the engine is already running on this exact device instance (same UID and same AudioDeviceID),
         // do not touch the HAL output or process tap. Tearing down or rebinding
@@ -351,6 +384,7 @@ final class EQEngine: ObservableObject {
     }
 
     private func fullStart(output: AudioDevice) {
+        lastTargetOutput = output
         // Snapshot pre-teardown state so we can decide further down whether the
         // HAL Output AU needs to bounce. Bouncing costs ~tens of ms of AU
         // init + a DAC re-lock click on many devices; skipping it when the
@@ -358,7 +392,6 @@ final class EQEngine: ObservableObject {
         // toggle, same-rate spurious notification) into a near-silent
         // transition.
         let previousHalSampleRate = halSampleRate
-        let outputUnchanged = (activeOutput?.uid == output.uid)
         let halWasRunning = (halOutput.deviceID != 0)
 
         // If a fade-then-stop was in flight, finalize it synchronously so the
@@ -410,6 +443,8 @@ final class EQEngine: ObservableObject {
         //    and the resampler bridges tapSR → halSR.
         let inputDeviceID: AudioDeviceID
         let tapSampleRate: Double
+        let anchoredDeviceID: AudioDeviceID
+        let anchoredDeviceUID: String
         do {
             let excludedBundleIDs = effectiveExcludedBundleIDs
             lastEffectiveExcludedBundleIDs = excludedBundleIDs
@@ -422,6 +457,8 @@ final class EQEngine: ObservableObject {
             )
             inputDeviceID = prepared.deviceID
             tapSampleRate = prepared.sampleRate
+            anchoredDeviceID = prepared.anchoredDeviceID
+            anchoredDeviceUID = prepared.anchoredDeviceUID
             activeSampleRate = tapSampleRate
         } catch CoreAudioError.noProcessesToTap {
             try? tapInput.stop()
@@ -430,6 +467,9 @@ final class EQEngine: ObservableObject {
             isRunning = false
             statusMessage = "No apps to tap (all excluded or none running)"
             log.info("Tap setup skipped: no processes to tap")
+            if !isUserStopped {
+                scheduleAutoRetry(output: output)
+            }
             return
         } catch {
             try? tapInput.stop()
@@ -438,8 +478,26 @@ final class EQEngine: ObservableObject {
             isRunning = false
             statusMessage = "Error: \(String(describing: error))"
             log.error("Tap setup failed: \(String(describing: error))")
+            if !isUserStopped {
+                scheduleAutoRetry(output: output)
+            }
             return
         }
+
+        // If aggregate creation fell back to another sub-device (e.g. system default or built-in speaker)
+        // because the requested output device disconnected, synchronize the HAL output to match the anchored device.
+        let targetOutput: AudioDevice
+        if anchoredDeviceID != output.id {
+            if let fallbackDev = CoreAudioDevices.all().first(where: { $0.id == anchoredDeviceID || $0.uid == anchoredDeviceUID }) {
+                log.warning("Output device \(output.name) failed to anchor aggregate; fell back to \(fallbackDev.name)")
+                targetOutput = fallbackDev
+            } else {
+                targetOutput = output
+            }
+        } else {
+            targetOutput = output
+        }
+        lastTargetOutput = targetOutput
 
         // Pin halSR = device's *current nominal* rate (see `preferredHalSR`).
         // This keeps the steady-state pipeline at the device rate — typically
@@ -447,13 +505,16 @@ final class EQEngine: ObservableObject {
         // upsampling every buffer to the device max. If a hi-res app later
         // moves the device rate mid-run, the HAL Output AU's internal SRC
         // bridges the halSR → device-rate gap; we don't re-pin.
-        guard let halSR = Self.preferredHalSR(for: output.id) else {
+        guard let halSR = Self.preferredHalSR(for: targetOutput.id) else {
             try? tapInput.stop()
             try? halOutput.stop()
             ringBuffer.reset()
             isRunning = false
             statusMessage = "Error: could not read output device sample rate"
-            log.error("Could not read output device rate")
+            log.error("Could not read output device rate for \(targetOutput.name)")
+            if !isUserStopped {
+                scheduleAutoRetry(output: targetOutput)
+            }
             return
         }
         self.halSampleRate = halSR
@@ -462,6 +523,7 @@ final class EQEngine: ObservableObject {
         // client format (halSR) or its bound device requires a full stop/init;
         // otherwise we can leave the AU running and just rebuild the tap
         // behind it. With pinned halSR, this is true for almost every restart.
+        let outputUnchanged = (activeOutput?.uid == targetOutput.uid)
         let canKeepHAL = halWasRunning
             && outputUnchanged
             && previousHalSampleRate == halSR
@@ -503,10 +565,10 @@ final class EQEngine: ObservableObject {
         //    the first input callback fires. Crossfeed and the spectrum analyzer are
         //    configured against the tap's native rate so their per-sample math (ITD
         //    delay, FFT bin → Hz mapping) is correct relative to what was captured.
-        activeOutput = output
+        activeOutput = targetOutput
         if let preset = effectivePreset ?? lastConfiguredPreset {
             lastConfiguredPreset = preset
-            let activeUID = output.uid
+            let activeUID = targetOutput.uid
             let eqOn = outputPreferences?.enableEQ(for: activeUID) ?? true
             let preampOn = outputPreferences?.enablePreamp(for: activeUID) ?? true
             eqProcessor.configure(preset: preset, sampleRate: tapSampleRate, enableEQ: eqOn, enablePreamp: preampOn)
@@ -533,14 +595,16 @@ final class EQEngine: ObservableObject {
                 resampler.processIntoRingBuffer(left: left, right: right, frames: frames, ringBuffer: ringBuffer)
             }
 
-            // 5. Start the output AU on the user's chosen device — unless it's
+            // 5. Start the output AU on the target device — unless it's
             //    still alive from the previous run.
             if !canKeepHAL {
-                try halOutput.start(deviceID: output.id, clientFormat: clientFormat)
+                try halOutput.start(deviceID: targetOutput.id, clientFormat: clientFormat)
             }
 
             isRunning = true
-            log.info("Engine started: tap=\(Int(tapSampleRate)) Hz → \(output.name) @ \(Int(halSR)) Hz halBounced=\(!canKeepHAL)")
+            autoRetryAttempt = 0
+            cancelPendingAutoRetry()
+            log.info("Engine started: tap=\(Int(tapSampleRate)) Hz → \(targetOutput.name) @ \(Int(halSR)) Hz halBounced=\(!canKeepHAL)")
 
             // Hold the output muted for ~150 ms before fading in, then ramp
             // up over the standard fade-in window. On a cold engine start,
@@ -555,8 +619,8 @@ final class EQEngine: ObservableObject {
 
             restartCooldownUntil = Date().addingTimeInterval(0.5)
 
-            lastDeviceRate = (try? CoreAudioSampleRate.nominal(for: output.id)) ?? 0
-            installListeners(inputDeviceID: inputDeviceID, outputDeviceID: output.id)
+            lastDeviceRate = (try? CoreAudioSampleRate.nominal(for: targetOutput.id)) ?? 0
+            installListeners(inputDeviceID: inputDeviceID, outputDeviceID: targetOutput.id)
             startDiagnosticTimer()
         } catch {
             isRunning = false
@@ -564,6 +628,9 @@ final class EQEngine: ObservableObject {
             log.error("Engine start failed: \(String(describing: error))")
             try? tapInput.stop()
             try? halOutput.stop()
+            if !isUserStopped {
+                scheduleAutoRetry(output: targetOutput)
+            }
         }
     }
 
@@ -596,6 +663,8 @@ final class EQEngine: ObservableObject {
     /// our tap. A pending fade-in is cancellable so stop / restart paths
     /// can supersede it cleanly.
     private func scheduleStartupFadeIn(halSR: Double) {
+        pendingFadeInWork?.cancel()
+        pendingFadeInWork = nil
         pendingStartFadeInWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
@@ -616,10 +685,16 @@ final class EQEngine: ObservableObject {
     /// happens after the fade completes. `completion` fires once the
     /// teardown is done — used by the app delegate to gate
     /// `applicationShouldTerminate`'s reply on the fade finishing.
-    func stop(completion: (() -> Void)? = nil) {
+    func stop(isUserInitiated: Bool = false, completion: (() -> Void)? = nil) {
+        if isUserInitiated {
+            isUserStopped = true
+            cancelPendingAutoRetry()
+        }
+        if let completion {
+            pendingStopCompletions.append(completion)
+        }
         guard isRunning, halSampleRate != nil else {
             finishStopSynchronously()
-            completion?()
             return
         }
 
@@ -644,9 +719,11 @@ final class EQEngine: ObservableObject {
         pendingStopWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
-                guard let self else { completion?(); return }
+                guard let self else {
+                    self?.drainPendingStopCompletions()
+                    return
+                }
                 self.finishStopSynchronously()
-                completion?()
             }
         }
         pendingStopWork = work
@@ -655,6 +732,18 @@ final class EQEngine: ObservableObject {
         // the AU.
         let delay = Self.stopFadeOutSeconds + 0.015
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    func stopUserInitiated(completion: (() -> Void)? = nil) {
+        stop(isUserInitiated: true, completion: completion)
+    }
+
+    private func drainPendingStopCompletions() {
+        let completions = pendingStopCompletions
+        pendingStopCompletions.removeAll()
+        for c in completions {
+            c()
+        }
     }
 
     /// Synchronously tear down listeners, the diagnostic timer, the tap,
@@ -683,6 +772,7 @@ final class EQEngine: ObservableObject {
         isRunning = false
         isPlayingAudio = false
         statusMessage = "Stopped"
+        drainPendingStopCompletions()
     }
 
     // MARK: - Runtime change handling
@@ -713,14 +803,8 @@ final class EQEngine: ObservableObject {
                 self?.handleOutputRateNotification(deviceID: outputDeviceID)
             }
         }
-        // Apps registering (or de-registering) with Core Audio. Always
-        // installed; the handler consults the user setting, so toggling it
-        // takes effect without restarting the engine.
-        processListListener = AudioProcessListChangeListener { [weak self] in
-            Task { @MainActor in
-                self?.handleProcessListChange()
-            }
-        }
+        // Apps registering (or de-registering) with Core Audio.
+        ensureProcessListListener()
         untappedProcessWatcher = UntappedProcessWatcher { [weak self] obj in
             Task { @MainActor in
                 guard let self, self.isRunning else { return }
@@ -746,7 +830,19 @@ final class EQEngine: ObservableObject {
     /// If an untapped process is already producing audio or is an urgent system
     /// preview service (QuickLook), it triggers an immediate 0ms fast-path rebuild.
     private func handleProcessListChange() {
-        guard isRunning, Self.followNewAudioAppsEnabled else { return }
+        guard Self.followNewAudioAppsEnabled else { return }
+        if !isRunning {
+            guard !isUserStopped else { return }
+            let all = (try? AudioProcessInfo.allProcessObjects()) ?? []
+            let valid = all.filter { AudioProcessInfo.isValidProcessObject($0) }
+            if !valid.isEmpty, let output = lastTargetOutput ?? CoreAudioDevices.defaultOutput() {
+                log.info("Audio process detected while engine idle; autostarting engine on \(output.name)")
+                autoRetryAttempt = 0
+                cancelPendingAutoRetry()
+                start(output: output)
+            }
+            return
+        }
         let untapped = untappedProcessObjects()
         untappedProcessWatcher?.update(untapped: untapped)
         guard !untapped.isEmpty else { return }
@@ -825,16 +921,26 @@ final class EQEngine: ObservableObject {
     /// Process objects that exist now but weren't targets when the current tap
     /// was built — excluding our own process (its output is the EQ'd signal we
     /// just played) and anything on the user's exclusion list (deliberately
-    /// untapped).
+    /// untapped). Checks object-to-PID mapping to detect recycled AudioObjectIDs.
     private func untappedProcessObjects() -> [AudioObjectID] {
         let tapped = tapInput.tappedProcessObjects
-        guard !tapped.isEmpty,
-              let all = try? AudioProcessInfo.allProcessObjects() else { return [] }
+        let tappedPIDs = tapInput.tappedProcessPIDMap
+        guard let all = try? AudioProcessInfo.allProcessObjects() else { return [] }
         let excluded = effectiveExcludedBundleIDs
         let ownObject = try? AudioProcessInfo.processObject(for: getpid())
         return all.filter { obj in
             if let ownObject, obj == ownObject { return false }
-            if tapped.contains(obj) { return false }
+            guard AudioProcessInfo.isValidProcessObject(obj),
+                  let currentPID = AudioProcessInfo.pid(for: obj),
+                  currentPID > 0 else {
+                return false
+            }
+            if tapped.contains(obj) {
+                if let recordedPID = tappedPIDs[obj], recordedPID == currentPID {
+                    return false
+                }
+                log.info("AudioObjectID \(obj) recycled: previous pid=\(tappedPIDs[obj] ?? 0), new pid=\(currentPID)")
+            }
             if !excluded.isEmpty,
                let bundleID = AudioProcessInfo.bundleID(for: obj),
                excluded.contains(bundleID) { return false }
@@ -922,6 +1028,8 @@ final class EQEngine: ObservableObject {
         let sr = halSampleRate ?? 48000
         let totalMs = Int((Self.deviceRateFadeOutSeconds + Self.deviceRateMuteHoldSeconds + Self.deviceRateFadeInSeconds) * 1000)
         log.info("Device-rate fade-mute scheduled (~\(totalMs) ms total disturbance)")
+        pendingStartFadeInWork?.cancel()
+        pendingStartFadeInWork = nil
         pendingFadeInWork?.cancel()
         ringBuffer.setOutputGain(0, rampFrames: Int(Self.deviceRateFadeOutSeconds * sr))
 
@@ -1060,11 +1168,80 @@ final class EQEngine: ObservableObject {
         pendingStartFadeInWork = nil
         pendingTapTargetCheck?.cancel()
         pendingTapTargetCheck = nil
+        cancelPendingAutoRetry()
         inputRateListener = nil
         outputRateListener = nil
-        processListListener = nil
         untappedProcessWatcher?.stopAll()
         untappedProcessWatcher = nil
+        // Note: processListListener stays retained via ensureProcessListListener()
+        // so apps launching mid-session can wake an idle engine when !isUserStopped.
+    }
+
+    private func scheduleAutoRetry(output: AudioDevice) {
+        cancelPendingAutoRetry()
+        guard !isUserStopped else { return }
+        guard autoRetryAttempt < Self.maxAutoRetries else {
+            log.warning("Auto-retry limit reached (\(Self.maxAutoRetries) attempts). Waiting for manual restart or topology change.")
+            return
+        }
+
+        autoRetryAttempt += 1
+        let delay = min(Double(autoRetryAttempt) * 0.5, 3.0)
+        log.info("Scheduling engine auto-retry (attempt \(self.autoRetryAttempt)/\(Self.maxAutoRetries)) in \(delay)s for \(output.name)")
+
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                guard !self.isUserStopped else { return }
+                log.info("Executing engine auto-retry (attempt \(self.autoRetryAttempt))")
+                self.fullStart(output: output)
+            }
+        }
+        pendingAutoRetryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func cancelPendingAutoRetry() {
+        pendingAutoRetryWork?.cancel()
+        pendingAutoRetryWork = nil
+    }
+
+    // MARK: - Sleep & Wake Handling
+
+    func prepareForSleep() {
+        log.info("System preparing for sleep (willSleepNotification)")
+        guard isRunning else { return }
+        wasRunningBeforeSleep = true
+        // Synchronously mute and tear down audio chain before sleep so no deferred timers fire on wake
+        ringBuffer.setOutputGain(0, rampFrames: 0)
+        finishStopSynchronously()
+    }
+
+    func resumeFromWake(
+        outputProvider: @escaping () -> AudioDevice?,
+        startEngineOnLaunch: Bool,
+        onBeforeStart: ((AudioDevice) -> Void)? = nil
+    ) {
+        log.info("System did wake from sleep (didWakeNotification), wasRunningBeforeSleep=\(self.wasRunningBeforeSleep), isUserStopped=\(self.isUserStopped)")
+        pendingStopWork?.cancel()
+        pendingStopWork = nil
+        let shouldRestart = wasRunningBeforeSleep || (!isUserStopped && startEngineOnLaunch)
+        wasRunningBeforeSleep = false
+        guard shouldRestart else { return }
+
+        // CoreAudio devices take a brief moment on wake to stabilize
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self, !self.isUserStopped else { return }
+            guard !self.isRunning else {
+                log.info("resumeFromWake: engine is already running (e.g. topology change started it) — no-op")
+                return
+            }
+            if let output = outputProvider() ?? self.activeOutput ?? self.lastTargetOutput ?? CoreAudioDevices.defaultOutput() {
+                log.info("Waking audio engine on \(output.name)")
+                onBeforeStart?(output)
+                self.start(output: output)
+            }
+        }
     }
 
     private func scheduleRestart(reason: String, force: Bool = false, immediate: Bool = false) {

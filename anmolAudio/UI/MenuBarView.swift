@@ -689,10 +689,7 @@ struct MenuBarView: View {
 
                         HStack(spacing: 8) {
                             // App Icon with instant hover tooltip
-                            Image(nsImage: AudioProcessInfo.icon(forBundleID: app.bundleID) ?? NSWorkspace.shared.icon(for: .application))
-                                .resizable()
-                                .aspectRatio(contentMode: .fit)
-                                .frame(width: 22, height: 22)
+                            AppIconView(bundleID: app.bundleID, size: 22)
                                 .contentShape(Rectangle())
                                 .onHover { hovering in
                                     withAnimation(.easeInOut(duration: 0.12)) {
@@ -995,7 +992,7 @@ struct MenuBarView: View {
                 .multilineTextAlignment(.leading)
                 .lineLimit(3)
             Button {
-                if engine.isRunning { engine.stop() } else { startEngine() }
+                if engine.isRunning { engine.stopUserInitiated() } else { startEngine() }
             } label: {
                 Image(systemName: engine.isRunning ? "power.circle.fill" : "power.circle")
                     .foregroundStyle(engine.isRunning ? Color.green : Color.secondary)
@@ -1090,20 +1087,27 @@ struct MenuBarView: View {
             suggestionAlternatives = []
             return
         }
-        let matches = PresetSuggester.suggestions(
-            forDevice: device.name,
-            in: presetCatalog.entries
-        )
+        let deviceName = device.name
+        let entries = presetCatalog.entries
         let enabled = presetCatalog.enabledIDs
-        // If ANY confident match is already enabled, treat this as a device the
-        // user has already curated and stay quiet — don't second-guess them.
-        if matches.contains(where: { enabled.contains($0.entry.id) }) {
-            suggestion = nil
-            suggestionAlternatives = []
-            return
+
+        Task.detached(priority: .userInitiated) {
+            let matches = PresetSuggester.suggestions(
+                forDevice: deviceName,
+                in: entries
+            )
+            await MainActor.run {
+                // If ANY confident match is already enabled, treat this as a device the
+                // user has already curated and stay quiet — don't second-guess them.
+                if matches.contains(where: { enabled.contains($0.entry.id) }) {
+                    self.suggestion = nil
+                    self.suggestionAlternatives = []
+                    return
+                }
+                self.suggestion = matches.first
+                self.suggestionAlternatives = Array(matches.dropFirst())
+            }
         }
-        suggestion = matches.first
-        suggestionAlternatives = Array(matches.dropFirst())
     }
 
     /// Called from the preset dropdown's Binding.set when the USER explicitly
@@ -1132,25 +1136,31 @@ struct MenuBarView: View {
         guard let device = deviceManager.selectedOutput else { return }
         devicePresetMemory.clearDismissedSuggestion(for: device.uid)
         noMatchesNotice = nil
-        let matches = PresetSuggester.suggestions(
-            forDevice: device.name,
-            in: presetCatalog.entries
-        )
+        let deviceName = device.name
+        let entries = presetCatalog.entries
         let enabled = presetCatalog.enabledIDs
-        let remaining = matches.filter { !enabled.contains($0.entry.id) }
-        if let first = remaining.first {
-            suggestion = first
-            suggestionAlternatives = Array(remaining.dropFirst())
-            return
-        }
-        suggestion = nil
-        suggestionAlternatives = []
-        let name = device.name
-        noMatchesNotice = name
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
-            if noMatchesNotice == name {
-                noMatchesNotice = nil
+
+        Task.detached(priority: .userInitiated) {
+            let matches = PresetSuggester.suggestions(
+                forDevice: deviceName,
+                in: entries
+            )
+            await MainActor.run {
+                let remaining = matches.filter { !enabled.contains($0.entry.id) }
+                if let first = remaining.first {
+                    self.suggestion = first
+                    self.suggestionAlternatives = Array(remaining.dropFirst())
+                    return
+                }
+                self.suggestion = nil
+                self.suggestionAlternatives = []
+                self.noMatchesNotice = deviceName
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    if self.noMatchesNotice == deviceName {
+                        self.noMatchesNotice = nil
+                    }
+                }
             }
         }
     }
@@ -1233,7 +1243,7 @@ struct MenuBarView: View {
         switch AudioCapturePermission.preflight() {
         case .authorized:
             applySelectedPreset()
-            engine.start(output: output)
+            engine.startUserInitiated(output: output)
         case .unknown:
             // OS is about to prompt — show the welcome copy first so the
             // user understands what "audio input" means in our context.
@@ -1279,13 +1289,21 @@ struct MenuBarView: View {
         wireUp()
         applySelectedPreset()
         reevaluateSuggestion()
-        runningAudioApps = AudioProcessInfo.runningAudioApps()
-        if isAppVolumesExpanded {
-            startMetering()
+        Task.detached(priority: .userInitiated) {
+            let apps = AudioProcessInfo.runningAudioApps()
+            await MainActor.run {
+                self.runningAudioApps = apps
+                if self.isAppVolumesExpanded {
+                    self.startMetering()
+                }
+            }
         }
         processListListener = AudioProcessListChangeListener {
-            Task { @MainActor in
-                runningAudioApps = AudioProcessInfo.runningAudioApps()
+            Task.detached(priority: .userInitiated) {
+                let apps = AudioProcessInfo.runningAudioApps()
+                await MainActor.run {
+                    self.runningAudioApps = apps
+                }
             }
         }
     }

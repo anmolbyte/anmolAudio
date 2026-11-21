@@ -160,7 +160,6 @@ struct EditablePercentageLabel: View {
                 Text(text)
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(isMuted ? Color.red : (isBoosted ? Color.orange : Color.secondary))
-                    .frame(minWidth: 28, alignment: .trailing)
                     .contentShape(Rectangle())
                     .onTapGesture(count: 2) {
                         guard !isBypassed else { return }
@@ -170,9 +169,10 @@ struct EditablePercentageLabel: View {
                             isFocused = true
                         }
                     }
-                    .help(isBypassed ? "Bypassed from EQ" : "Double-click to type volume (0-150%)")
+                    .help(isBypassed ? "Pipeline Bypassed (hardware direct)" : "Double-click to type volume (0-150%)")
             }
         }
+        .frame(width: 52, alignment: .trailing)
         .onChange(of: isFocused) { _, focused in
             if !focused && isEditing {
                 commitEdit()

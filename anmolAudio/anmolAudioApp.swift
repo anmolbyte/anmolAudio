@@ -383,7 +383,11 @@ private struct MenuBarLabel: View {
                 // Wire up onTopologyChange at launch so hardware changes (plug/unplug)
                 // restart or adjust the engine even before the popover has ever been opened.
                 deviceManager.onTopologyChange = { [weak e = engine, weak dm = deviceManager, weak pc = presetCatalog, weak ps = presetStore, weak dpm = devicePresetMemory, weak op = outputPreferences] in
-                    guard let engine = e, engine.isRunning else { return }
+                    guard let engine = e else { return }
+                    guard !engine.isUserStopped else {
+                        launchLog.info("onTopologyChange: engine is user-stopped, ignoring topology change")
+                        return
+                    }
                     guard let output = dm?.selectedOutput else {
                         engine.stop()
                         return
@@ -458,11 +462,26 @@ private struct MenuBarLabel: View {
                     pendingAutostart = false
                     applyPreset(for: out)
                     engine.start(output: out)
-                } else if let out = newOut, engine.isRunning {
+                } else if let out = newOut, (engine.isRunning || (!engine.isUserStopped && startEngineOnLaunch)) {
                     applyPreset(for: out)
                     engine.start(output: out)
                 } else if newOut == nil, engine.isRunning {
                     engine.stop()
+                }
+            }
+            .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willSleepNotification)) { _ in
+                launchLog.info("NSWorkspace.willSleepNotification received; pausing audio engine before sleep")
+                engine.prepareForSleep()
+            }
+            .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
+                launchLog.info("NSWorkspace.didWakeNotification received; refreshing device topology and resuming engine")
+                deviceManager.refresh(initial: false)
+                engine.resumeFromWake(
+                    outputProvider: { deviceManager.selectedOutput },
+                    startEngineOnLaunch: startEngineOnLaunch
+                ) { out in
+                    Self.applyPreset(for: out, engine: engine, presetCatalog: presetCatalog, presetStore: presetStore, devicePresetMemory: devicePresetMemory, outputPreferences: outputPreferences, isLidClosed: deviceManager.isLidClosed)
+                    engine.updateChannelRouting()
                 }
             }
             .onChange(of: deviceManager.isLidClosed) { _, _ in
